@@ -1992,6 +1992,14 @@ impl Db {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![Uuid::new_v4().to_string(), project_id, issue_id, verb, field, old_val, new_val, comment, now_iso()],
         );
+        if let Some(hooks) = self.get_kv("webhooks").and_then(|s| serde_json::from_str(&s).ok()) {
+            crate::webhook::dispatch(
+                &hooks,
+                "issue",
+                verb,
+                serde_json::json!({ "project_id": project_id, "issue_id": issue_id, "field": field, "old_value": old_val, "new_value": new_val, "comment": comment }),
+            );
+        }
     }
 
     pub fn list_activities(&self, issue_id: &str) -> SqlResult<Vec<Activity>> {

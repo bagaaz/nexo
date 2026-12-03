@@ -251,6 +251,30 @@ fn route_api_v1(
         return (200, json!(db.get_me()), false);
     }
 
+    if s.first() == Some(&"webhooks") {
+        let mut hooks: Vec<Value> = db.get_kv("webhooks").and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
+        let save = |h: &Vec<Value>| db.set_kv("webhooks", &Value::Array(h.clone()).to_string());
+        return match (method, s.len()) {
+            (Method::Get, 1) => (200, Value::Array(hooks), false),
+            (Method::Post, 1) => {
+                let url = body["url"].as_str().unwrap_or_default();
+                if !url.starts_with("http://") {
+                    return (400, json!({ "error": "url deve começar com http:// (https não é suportado)" }), false);
+                }
+                let hook = json!({
+                    "id": uuid::Uuid::new_v4().to_string(), "url": url, "active": true,
+                    "secret": body["secret"].as_str().map(String::from).unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string()),
+                });
+                hooks.push(hook.clone());
+                match save(&hooks) { Ok(()) => (201, hook, false), Err(e) => (500, json!({ "error": e }), false) }
+            }
+            (Method::Delete, 2) => {
+                hooks.retain(|h| h["id"] != s[1]);
+                match save(&hooks) { Ok(()) => (204, json!({}), false), Err(e) => (500, json!({ "error": e }), false) }
+            }
+            _ => (404, json!({ "error": "Rota não encontrada" }), false),
+        };
+    }
     if s == ["export"] && *method == Method::Get {
         return match db.export_json() {
             Ok(v) => (200, v, false),
