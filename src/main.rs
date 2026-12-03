@@ -2055,6 +2055,43 @@ fn main() {
         });
     }
     {
+        let w = ui.as_weak();
+        let db_path = ctrl.borrow().db.path.clone();
+        ui.on_import_plane(move |url, slug, key| {
+            let (w, db_path) = (w.clone(), db_path.clone());
+            let (url, slug, key) = (url.to_string(), slug.to_string(), key.to_string());
+            // Rede lenta: roda em outra thread, com a própria conexão SQLite (WAL permite).
+            std::thread::spawn(move || {
+                let say = |w: &slint::Weak<AppWindow>, msg: String, err: bool, done: bool| {
+                    let w = w.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(app) = w.upgrade() {
+                            notify(&app, msg, err);
+                            if done {
+                                app.set_plane_busy(false);
+                                app.invoke_check_external_updates();
+                            }
+                        }
+                    });
+                };
+                let res = Db::open(&db_path).and_then(|db| {
+                    let w2 = w.clone();
+                    nexo::plane_import::import_from_plane(&db, &url, &slug, &key, &move |m| say(&w2, m.to_string(), false, false))
+                });
+                match res {
+                    Ok(r) => {
+                        let mut m = format!("Importado do Plane: {} projeto(s), {} itens, {} comentários ({} já existiam).", r.projects, r.issues, r.comments, r.skipped);
+                        if let Some(first) = r.warnings.first() {
+                            m.push_str(&format!(" {} aviso(s), ex.: {first}", r.warnings.len()));
+                        }
+                        say(&w, m, !r.warnings.is_empty(), true);
+                    }
+                    Err(e) => say(&w, format!("Falha ao importar do Plane: {e}"), true, true),
+                }
+            });
+        });
+    }
+    {
         let c = ctrl.clone();
         let w = ui.as_weak();
         ui.on_backup_now(move || {

@@ -1143,6 +1143,11 @@ export component AppWindow inherits Window {
     in-out property <bool> tray-hint-open: false;
     callback export-data();
     callback import-csv();
+    callback import-plane(string, string, string);
+    in-out property <bool> plane-busy: false;
+    in-out property <string> plane-url: "http://localhost";
+    in-out property <string> plane-slug: "";
+    in-out property <string> plane-key: "";
     callback backup-now();
     callback update-palette-query(string);
     callback activate-palette-item(string, string);
@@ -3451,6 +3456,33 @@ export component AppWindow inherits Window {
                                             text: "Iniciar com o Windows (na bandeja)";
                                             checked: root.autostart;
                                             toggled => { root.set-autostart(!root.autostart); }
+                                        }
+                                    }
+                                    Text { text: "Importar de um Plane oficial (ex.: Docker local)"; font-size: 13px; font-weight: 600; color: Theme.txt-primary; }
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        Text { width: 150px; text: "URL do Plane:"; color: Theme.txt-secondary; vertical-alignment: center; }
+                                        PropelInput { horizontal-stretch: 1; text <=> root.plane-url; mono: true; placeholder: "http://localhost"; }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        Text { width: 150px; text: "Slug do workspace:"; color: Theme.txt-secondary; vertical-alignment: center; }
+                                        PropelInput { horizontal-stretch: 1; text <=> root.plane-slug; mono: true; placeholder: "meu-workspace (aparece na URL do Plane)"; }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        Text { width: 150px; text: "API key do Plane:"; color: Theme.txt-secondary; vertical-alignment: center; }
+                                        PropelInput { horizontal-stretch: 1; text <=> root.plane-key; mono: true; placeholder: "plane_api_... (Perfil → Tokens de API)"; }
+                                    }
+                                    HorizontalLayout {
+                                        alignment: start;
+                                        spacing: 10px;
+                                        Text { width: 150px; text: ""; }
+                                        PropelButton {
+                                            label: root.plane-busy ? "Importando..." : "Importar do Plane";
+                                            variant: "primary";
+                                            btn-height: 30px;
+                                            clicked => { if (!root.plane-busy) { root.plane-busy = true; root.import-plane(root.plane-url, root.plane-slug, root.plane-key); } }
                                         }
                                     }
                                     HorizontalLayout {

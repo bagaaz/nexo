@@ -54,6 +54,8 @@ Os pacotes prontos para **Windows (x64)** e **Linux (x64)** são gerados na past
 > **Dados:** em Configurações há **Exportar (JSON + CSV)**, **Importar CSV** (lê `imports/importar.csv` na pasta de dados e cria os itens no projeto aberto; aceita `,` ou `;` e ignora nomes repetidos) e **Backup agora** (também há um backup automático diário em `backups/`, com as 7 mais recentes). Para restaurar, feche o app e rode `nexo --restore <backup.db>`; o banco anterior fica como `nexo.db.antes-restore`.
 > **Webhooks:** `POST /api/v1/webhooks/` (`url` http/https, `secret` opcional), `GET /api/v1/webhooks/logs/` para as últimas entregas. 3 tentativas por evento; eventos de itens, comentários, ciclos e módulos.
 
+> **Importar de um Plane oficial:** em Configurações → Aparência e Armazenamento Local, informe a URL do Plane (ex.: `http://localhost` no Docker padrão), o *slug* do workspace (o trecho da URL do Plane) e uma API key (Plane → Perfil → Tokens de API). Importa projetos, estados, etiquetas, itens (pai, prioridade, datas, descrição), comentários e links. Não importa ciclos, módulos, páginas, anexos nem estimativas. Pode rodar de novo sem duplicar (itens com o mesmo nome no projeto são pulados).
+
 ## Atalhos de Teclado
 
 | Atalho | Ação |
