@@ -1,0 +1,39 @@
+[package]
+name = "nexo"
+version = "0.1.0"
+edition = "2021"
+default-run = "nexo"
+description = "Nexo — Gerenciador de projetos nativo (Slint + SQLite + REST v1 + MCP)"
+license = "MIT"
+
+[[bin]]
+name = "nexo"
+path = "src/main.rs"
+
+[[bin]]
+name = "nexo-mcp"
+path = "src/bin/nexo_mcp.rs"
+
+[[bin]]
+name = "nexo-setup"
+path = "installer/windows_setup.rs"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+slint = { version = "1.19", default-features = false, features = ["compat-1-2", "std", "backend-winit", "renderer-femtovg", "renderer-software"] }
+tiny_http = "0.12"
+uuid = { version = "1.11", features = ["v4"] }
+
+[build-dependencies]
+slint-build = "1.19"
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

@@ -1,0 +1,8 @@
+/_ref/
+/.toolchain/
+/target/
+/dist/
+*.db
+*.db-wal
+*.db-shm
+/.cargo/
