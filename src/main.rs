@@ -809,6 +809,9 @@ fn main() {
     }
 
     let db = Db::open_default().expect("Falha ao inicializar banco Nexo");
+    if let Err(e) = db.backup_daily() {
+        eprintln!("Backup diário falhou: {e}");
+    }
     let settings = db.get_settings();
     let desired_port: u16 = nexo::db::env_var("PORT")
         .and_then(|s| s.parse().ok())
@@ -1992,6 +1995,37 @@ fn main() {
                 guard.save_kv("ui_page_id", "");
                 guard.refresh_all(&app);
                 notify(&app, "Página excluída.", false);
+            }
+        });
+    }
+
+    {
+        let c = ctrl.clone();
+        let w = ui.as_weak();
+        ui.on_export_data(move || {
+            let Some(app) = w.upgrade() else { return };
+            let db = &c.borrow().db;
+            let dir = nexo::db::default_data_dir().join("exports");
+            let file = dir.join(format!("nexo-export-{}.json", chrono::Local::now().format("%Y-%m-%d_%H%M%S")));
+            let res = db.export_json().and_then(|v| {
+                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                std::fs::write(&file, serde_json::to_vec_pretty(&v).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+            });
+            match res {
+                Ok(()) => notify(&app, &format!("Exportado em {}", file.display()), false),
+                Err(e) => notify(&app, &format!("Falha ao exportar: {e}"), true),
+            }
+        });
+    }
+    {
+        let c = ctrl.clone();
+        let w = ui.as_weak();
+        ui.on_backup_now(move || {
+            let Some(app) = w.upgrade() else { return };
+            match c.borrow().db.backup_daily() {
+                Ok(Some(p)) => notify(&app, &format!("Backup salvo em {}", p.display()), false),
+                Ok(None) => notify(&app, "O backup de hoje já existe.", false),
+                Err(e) => notify(&app, &format!("Falha no backup: {e}"), true),
             }
         });
     }

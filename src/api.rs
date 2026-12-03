@@ -236,6 +236,13 @@ fn route_api_v1(
         return (200, json!(db.get_me()), false);
     }
 
+    if s == ["export"] && *method == Method::Get {
+        return match db.export_json() {
+            Ok(v) => (200, v, false),
+            Err(e) => (500, json!({ "error": e }), false),
+        };
+    }
+
     // Rotas sob /workspaces/{slug}/...
     if s.len() < 2 || s[0] != "workspaces" {
         return (404, json!({ "error": "Rota não encontrada" }), false);

@@ -810,6 +810,68 @@ impl Db {
         Ok(())
     }
 
+    /// Cópia consistente do banco em `<dados>/backups/nexo-AAAA-MM-DD.db`, no máx. uma por dia; mantém as 7 mais recentes.
+    pub fn backup_daily(&self) -> Result<Option<PathBuf>, String> {
+        if self.path.as_os_str() == ":memory:" {
+            return Ok(None);
+        }
+        let dir = self.path.parent().unwrap_or(Path::new(".")).join("backups");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let dest = dir.join(format!("nexo-{}.db", today_local()));
+        if dest.exists() {
+            return Ok(None);
+        }
+        self.conn
+            .execute("VACUUM INTO ?1", params![dest.to_string_lossy()])
+            .map_err(|e| e.to_string())?;
+        let mut old: Vec<_> = std::fs::read_dir(&dir)
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("nexo-") && n.ends_with(".db")))
+            .collect();
+        old.sort();
+        let excess = old.len().saturating_sub(7);
+        for p in old.into_iter().take(excess) {
+            let _ = std::fs::remove_file(p);
+        }
+        Ok(Some(dest))
+    }
+
+    /// Despeja todas as tabelas reais (sem FTS/sqlite_*) como `{tabela: [linhas]}`.
+    pub fn export_json(&self) -> Result<serde_json::Value, String> {
+        use rusqlite::types::ValueRef;
+        let mut st = self
+            .conn
+            .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '%\\_fts%' ESCAPE '\\' ORDER BY name")
+            .map_err(|e| e.to_string())?;
+        let names: Vec<String> = st.query_map([], |r| r.get(0)).map_err(|e| e.to_string())?.flatten().collect();
+        let mut out = serde_json::Map::new();
+        for t in names {
+            let mut q = self.conn.prepare(&format!("SELECT * FROM \"{t}\"")).map_err(|e| e.to_string())?;
+            let cols: Vec<String> = q.column_names().iter().map(|c| c.to_string()).collect();
+            let rows = q
+                .query_map([], |r| {
+                    let mut o = serde_json::Map::new();
+                    for (i, c) in cols.iter().enumerate() {
+                        o.insert(c.clone(), match r.get_ref(i)? {
+                            ValueRef::Null => serde_json::Value::Null,
+                            ValueRef::Integer(n) => n.into(),
+                            ValueRef::Real(f) => f.into(),
+                            ValueRef::Text(b) => String::from_utf8_lossy(b).into_owned().into(),
+                            ValueRef::Blob(_) => serde_json::Value::Null,
+                        });
+                    }
+                    Ok(serde_json::Value::Object(o))
+                })
+                .map_err(|e| e.to_string())?
+                .flatten()
+                .collect();
+            out.insert(t, serde_json::Value::Array(rows));
+        }
+        Ok(serde_json::Value::Object(out))
+    }
+
     pub fn get_kv(&self, key: &str) -> Option<String> {
         self.conn
             .query_row("SELECT val FROM app_kv WHERE key = ?1", params![key], |r| r.get(0))
@@ -3247,6 +3309,23 @@ pub fn validate_hex_color(raw: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_json_has_core_tables_and_no_fts() {
+        let db = Db::open_in_memory().unwrap();
+        let v = db.export_json().unwrap();
+        assert!(v.get("users").is_some());
+        assert!(v.as_object().unwrap().keys().all(|k| !k.contains("_fts")));
+    }
+
+    #[test]
+    fn backup_daily_copies_once() {
+        let dir = std::env::temp_dir().join(format!("nexo-bk-{}", std::process::id()));
+        let db = Db::open(&dir.join("t.db")).unwrap();
+        assert!(db.backup_daily().unwrap().is_some());
+        assert!(db.backup_daily().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn sequence_monotonic_and_completed_sync() {
