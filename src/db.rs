@@ -355,6 +355,24 @@ pub fn module_status_label_pt(s: &str) -> &'static str {
     }
 }
 
+/// Parser CSV RFC 4180 (aspas, vírgulas e quebras de linha dentro de campos). Separador: vírgula.
+fn parse_csv(src: &str) -> Vec<Vec<String>> {
+    let (mut rows, mut row, mut f, mut q) = (Vec::new(), Vec::new(), String::new(), false);
+    let mut it = src.trim_start_matches('\u{feff}').chars().peekable();
+    while let Some(c) = it.next() {
+        match (c, q) {
+            ('"', true) if it.peek() == Some(&'"') => { f.push('"'); it.next(); }
+            ('"', _) => q = !q,
+            (',', false) => row.push(std::mem::take(&mut f)),
+            ('\r', false) => {}
+            ('\n', false) => { row.push(std::mem::take(&mut f)); rows.push(std::mem::take(&mut row)); }
+            _ => f.push(c),
+        }
+    }
+    if !f.is_empty() || !row.is_empty() { row.push(f); rows.push(row); }
+    rows
+}
+
 fn today_local() -> String {
     chrono::Local::now().format("%Y-%m-%d").to_string()
 }
@@ -890,6 +908,62 @@ impl Db {
             out.push_str("\r\n");
         }
         Ok(out)
+    }
+
+    /// Importa itens de um CSV (cabeçalho obrigatório; só `nome` é obrigatório). Linhas inválidas são
+    /// reportadas em `erros` sem abortar as demais. Estado: por nome (senão o padrão). Etiquetas: por nome, criadas se faltarem.
+    pub fn import_issues_csv(&self, project_id: &str, csv: &str) -> Result<(usize, Vec<String>), String> {
+        let rows = parse_csv(csv);
+        let head: Vec<String> = rows.first().ok_or("CSV vazio")?.iter().map(|h| h.trim().to_lowercase()).collect();
+        let col = |names: &[&str]| head.iter().position(|h| names.contains(&h.as_str()));
+        let (c_name, c_state, c_prio) = (col(&["nome", "name", "title", "titulo", "título"]), col(&["estado", "state"]), col(&["prioridade", "priority"]));
+        let (c_labels, c_start, c_due, c_desc) = (
+            col(&["etiquetas", "labels"]), col(&["inicio", "início", "start_date"]),
+            col(&["vencimento", "target_date"]), col(&["descricao", "descrição", "description"]),
+        );
+        let c_name = c_name.ok_or("O CSV precisa de uma coluna 'nome'")?;
+        self.get_project(project_id)?;
+        let mut labels = self.list_labels(project_id).map_err(|e| e.to_string())?;
+        let (mut ok, mut erros) = (0, Vec::new());
+        for (n, row) in rows.iter().enumerate().skip(1) {
+            let cell = |c: Option<usize>| {
+                let v = c.and_then(|i| row.get(i)).map(|v| v.trim()).unwrap_or("");
+                // desfaz o prefixo anti-fórmula aplicado na exportação
+                match v.strip_prefix('\'') { Some(r) if r.starts_with(['=', '+', '-', '@']) => r, _ => v }.to_string()
+            };
+            if row.iter().all(|c| c.trim().is_empty()) {
+                continue;
+            }
+            let mut label_ids = Vec::new();
+            for name in cell(c_labels).split(';').map(str::trim).filter(|l| !l.is_empty()) {
+                let id = match labels.iter().find(|l| l.name.eq_ignore_ascii_case(name)) {
+                    Some(l) => l.id.clone(),
+                    None => match self.create_label(project_id, name, "#6b7280", "", None) {
+                        Ok(l) => { let id = l.id.clone(); labels.push(l); id }
+                        Err(e) => { erros.push(format!("linha {}: etiqueta '{name}': {e}", n + 1)); continue; }
+                    },
+                };
+                label_ids.push(id);
+            }
+            let prio = cell(c_prio).to_lowercase();
+            let prio = match prio.as_str() {
+                "urgente" => "urgent", "alta" => "high", "média" | "media" => "medium", "baixa" => "low", "nenhuma" => "none", p => p,
+            }.to_string();
+            let opt = |v: String| (!v.is_empty()).then_some(v);
+            let r = self.create_issue(CreateIssueInput {
+                project_id: project_id.into(),
+                name: cell(Some(c_name)),
+                description_html: opt(cell(c_desc)).map(|d| format!("<p>{}</p>", d.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"))),
+                state: opt(cell(c_state)),
+                priority: opt(prio),
+                start_date: opt(cell(c_start)),
+                target_date: opt(cell(c_due)),
+                labels: Some(label_ids),
+                ..Default::default()
+            });
+            match r { Ok(_) => ok += 1, Err(e) => erros.push(format!("linha {}: {e}", n + 1)) }
+        }
+        Ok((ok, erros))
     }
 
     pub fn get_kv(&self, key: &str) -> Option<String> {
@@ -3337,6 +3411,21 @@ pub fn validate_hex_color(raw: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn csv_import_roundtrip_and_errors() {
+        let db = Db::open_in_memory().unwrap();
+        let pid = db.list_projects(false).unwrap()[0].id.clone();
+        let csv = "nome,prioridade,etiquetas,descricao\r\n\"Tarefa, com vírgula\",alta,\"bug; novo\",\"linha1\nlinha2 \"\"x\"\"\"\r\n,,,\r\n'=cmd,urgent,,\r\n";
+        let (ok, erros) = db.import_issues_csv(&pid, csv).unwrap();
+        assert_eq!((ok, erros.len()), (2, 0));
+        let issues = db.list_issues(&IssueFilter::default()).unwrap();
+        let t = issues.iter().find(|i| i.name == "Tarefa, com vírgula").unwrap();
+        assert_eq!(t.priority, "high");
+        assert_eq!(t.label_names.len(), 2);
+        assert!(issues.iter().any(|i| i.name == "=cmd"));
+        assert!(db.import_issues_csv(&pid, "x,y\n1,2").is_err());
+    }
 
     #[test]
     fn csv_escapes_and_has_header() {

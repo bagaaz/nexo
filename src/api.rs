@@ -275,6 +275,15 @@ fn route_api_v1(
             _ => (404, json!({ "error": "Rota não encontrada" }), false),
         };
     }
+    if s == ["import"] && *method == Method::Post {
+        let (Some(pid), Some(csv)) = (body["project_id"].as_str(), body["csv"].as_str()) else {
+            return (400, json!({ "error": "informe project_id e csv" }), false);
+        };
+        return match db.import_issues_csv(pid, csv) {
+            Ok((n, erros)) => (200, json!({ "imported": n, "errors": erros }), n > 0),
+            Err(e) => (400, json!({ "error": e }), false),
+        };
+    }
     if s == ["export"] && *method == Method::Get {
         return match db.export_json() {
             Ok(v) => (200, v, false),
