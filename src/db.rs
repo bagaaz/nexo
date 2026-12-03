@@ -872,6 +872,26 @@ impl Db {
         Ok(serde_json::Value::Object(out))
     }
 
+    /// Itens de trabalho em CSV (RFC 4180), uma linha por item.
+    pub fn export_issues_csv(&self) -> Result<String, String> {
+        let esc = |v: &str| {
+            // prefixo ' evita injeção de fórmula ao abrir no Excel
+            let v = if v.starts_with(['=', '+', '-', '@']) { format!("'{v}") } else { v.to_string() };
+            format!("\"{}\"", v.replace('"', "\"\""))
+        };
+        let mut out = String::from("chave,nome,estado,prioridade,etiquetas,estimativa,ciclo,inicio,vencimento,descricao\r\n");
+        for i in self.list_issues(&IssueFilter::default())? {
+            let row = [
+                i.key, i.name, i.state_name, i.priority, i.label_names.join("; "),
+                i.estimate_point.unwrap_or_default(), i.cycle_name.unwrap_or_default(),
+                i.start_date.unwrap_or_default(), i.target_date.unwrap_or_default(), i.description_stripped,
+            ];
+            out.push_str(&row.iter().map(|c| esc(c)).collect::<Vec<_>>().join(","));
+            out.push_str("\r\n");
+        }
+        Ok(out)
+    }
+
     pub fn get_kv(&self, key: &str) -> Option<String> {
         self.conn
             .query_row("SELECT val FROM app_kv WHERE key = ?1", params![key], |r| r.get(0))
@@ -3309,6 +3329,14 @@ pub fn validate_hex_color(raw: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn csv_escapes_and_has_header() {
+        let db = Db::open_in_memory().unwrap();
+        let csv = db.export_issues_csv().unwrap();
+        assert!(csv.starts_with("chave,nome,"));
+        assert!(csv.lines().all(|l| !l.contains(",=")));
+    }
 
     #[test]
     fn export_json_has_core_tables_and_no_fts() {

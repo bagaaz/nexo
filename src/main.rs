@@ -2011,8 +2011,9 @@ fn main() {
                 std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
                 std::fs::write(&file, serde_json::to_vec_pretty(&v).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
             });
+            let res = res.and_then(|()| std::fs::write(file.with_extension("csv"), db.export_issues_csv()?).map_err(|e| e.to_string()));
             match res {
-                Ok(()) => notify(&app, &format!("Exportado em {}", file.display()), false),
+                Ok(()) => notify(&app, &format!("Exportado (JSON + CSV) em {}", dir.display()), false),
                 Err(e) => notify(&app, &format!("Falha ao exportar: {e}"), true),
             }
         });

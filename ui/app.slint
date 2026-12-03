@@ -3436,7 +3436,7 @@ export component AppWindow inherits Window {
                                         alignment: start;
                                         spacing: 10px;
                                         Text { width: 150px; text: "Dados:"; color: Theme.txt-secondary; vertical-alignment: center; }
-                                        PropelButton { label: "Exportar JSON"; variant: "ghost"; btn-height: 30px; clicked => { root.export-data(); } }
+                                        PropelButton { label: "Exportar (JSON + CSV)"; variant: "ghost"; btn-height: 30px; clicked => { root.export-data(); } }
                                         PropelButton { label: "Backup agora"; variant: "ghost"; btn-height: 30px; clicked => { root.backup-now(); } }
                                     }
                                 }

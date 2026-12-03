@@ -176,6 +176,21 @@ fn handle_http_request(db: &Db, mut req: Request) -> bool {
         return false;
     }
 
+    if path.trim_end_matches('/').ends_with("/export") && query.get("format").map(String::as_str) == Some("csv") {
+        let resp = match db.export_issues_csv() {
+            Ok(csv) => {
+                let mut r = Response::from_data(csv.into_bytes());
+                if let Ok(h) = Header::from_bytes("Content-Type", "text/csv; charset=utf-8") {
+                    r.add_header(h);
+                }
+                r
+            }
+            Err(e) => Response::from_data(e.into_bytes()).with_status_code(StatusCode(500)),
+        };
+        let _ = req.respond(resp);
+        return false;
+    }
+
     let mut body_str = String::new();
     let _ = req.as_reader().read_to_string(&mut body_str);
 
