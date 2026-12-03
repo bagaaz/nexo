@@ -804,7 +804,24 @@ fn main() {
     // Modo CLI MCP stdio direto (ex.: `nexo mcp`)
     if args.get(1).map(String::as_str) == Some("mcp") {
         let db = Db::open_default().expect("Falha ao abrir banco SQLite");
+        let _ = db.backup_daily();
         run_stdio(&db).expect("Erro no loop MCP stdio");
+        nexo::webhook::flush(std::time::Duration::from_secs(15));
+        return;
+    }
+
+    // `nexo --restore <backup.db>`: com o app FECHADO, troca o banco atual pelo backup (o antigo vira .antes-restore).
+    if let Some(i) = args.iter().position(|a| a == "--restore") {
+        let src = args.get(i + 1).expect("uso: nexo --restore <arquivo.db>");
+        let dst = nexo::db::default_db_path();
+        if dst.exists() {
+            std::fs::rename(&dst, dst.with_extension("db.antes-restore")).expect("não foi possível guardar o banco atual");
+        }
+        for ext in ["db-wal", "db-shm"] {
+            let _ = std::fs::remove_file(dst.with_extension(ext));
+        }
+        std::fs::copy(src, &dst).expect("falha ao copiar o backup");
+        println!("Banco restaurado de {src}. O anterior foi guardado em {}", dst.with_extension("db.antes-restore").display());
         return;
     }
 
@@ -2016,6 +2033,25 @@ fn main() {
                 Ok(()) => notify(&app, &format!("Exportado (JSON + CSV) em {}", dir.display()), false),
                 Err(e) => notify(&app, &format!("Falha ao exportar: {e}"), true),
             }
+        });
+    }
+    {
+        let c = ctrl.clone();
+        let w = ui.as_weak();
+        ui.on_import_csv(move || {
+            let Some(app) = w.upgrade() else { return };
+            let file = nexo::db::default_data_dir().join("imports").join("importar.csv");
+            let pid = app.get_current_project_id().to_string();
+            let msg = match std::fs::read_to_string(&file) {
+                Err(_) => (format!("Coloque o CSV em {} e clique de novo.", file.display()), true),
+                Ok(csv) => match c.borrow().db.import_issues_csv(&pid, &csv, true) {
+                    Ok((n, e)) if e.is_empty() => (format!("{n} itens importados no projeto atual (nomes repetidos foram ignorados)."), false),
+                    Ok((n, e)) => (format!("{n} importados, {} com erro. Primeiro: {}", e.len(), e[0]), true),
+                    Err(e) => (format!("Falha ao importar: {e}"), true),
+                },
+            };
+            notify(&app, &msg.0, msg.1);
+            c.borrow_mut().refresh_all(&app);
         });
     }
     {

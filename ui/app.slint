@@ -1142,6 +1142,7 @@ export component AppWindow inherits Window {
     callback hide-to-tray();
     in-out property <bool> tray-hint-open: false;
     callback export-data();
+    callback import-csv();
     callback backup-now();
     callback update-palette-query(string);
     callback activate-palette-item(string, string);
@@ -3462,6 +3463,7 @@ export component AppWindow inherits Window {
                                         spacing: 10px;
                                         Text { width: 150px; text: "Dados:"; color: Theme.txt-secondary; vertical-alignment: center; }
                                         PropelButton { label: "Exportar (JSON + CSV)"; variant: "ghost"; btn-height: 30px; clicked => { root.export-data(); } }
+                                        PropelButton { label: "Importar CSV"; variant: "ghost"; btn-height: 30px; clicked => { root.import-csv(); } }
                                         PropelButton { label: "Backup agora"; variant: "ghost"; btn-height: 30px; clicked => { root.backup-now(); } }
                                     }
                                 }

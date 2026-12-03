@@ -51,6 +51,9 @@ Os pacotes prontos para **Windows (x64)** e **Linux (x64)** são gerados na past
 
 > **Bandeja do sistema (Windows):** fechar a janela não encerra o Nexo, ele segue em segundo plano com a API e o MCP no ar. Para reabrir, clique no ícone perto do relógio. Para encerrar de vez, use **Sair** no menu do ícone ou o botão ✕ no rodapé da barra lateral.
 
+> **Dados:** em Configurações há **Exportar (JSON + CSV)**, **Importar CSV** (lê `imports/importar.csv` na pasta de dados e cria os itens no projeto aberto; aceita `,` ou `;` e ignora nomes repetidos) e **Backup agora** (também há um backup automático diário em `backups/`, com as 7 mais recentes). Para restaurar, feche o app e rode `nexo --restore <backup.db>`; o banco anterior fica como `nexo.db.antes-restore`.
+> **Webhooks:** `POST /api/v1/webhooks/` (`url` http/https, `secret` opcional), `GET /api/v1/webhooks/logs/` para as últimas entregas. 3 tentativas por evento; eventos de itens, comentários, ciclos e módulos.
+
 ## Atalhos de Teclado
 
 | Atalho | Ação |

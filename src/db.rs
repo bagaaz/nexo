@@ -355,15 +355,18 @@ pub fn module_status_label_pt(s: &str) -> &'static str {
     }
 }
 
-/// Parser CSV RFC 4180 (aspas, vírgulas e quebras de linha dentro de campos). Separador: vírgula.
+/// Parser CSV RFC 4180 (aspas, separadores e quebras de linha dentro de campos). Separador: vírgula ou ponto e vírgula.
 fn parse_csv(src: &str) -> Vec<Vec<String>> {
+    // O Excel em pt-BR exporta com ';': decide pelo cabeçalho (primeira linha).
+    let first = src.lines().next().unwrap_or("");
+    let delim = if first.matches(';').count() > first.matches(',').count() { ';' } else { ',' };
     let (mut rows, mut row, mut f, mut q) = (Vec::new(), Vec::new(), String::new(), false);
     let mut it = src.trim_start_matches('\u{feff}').chars().peekable();
     while let Some(c) = it.next() {
         match (c, q) {
             ('"', true) if it.peek() == Some(&'"') => { f.push('"'); it.next(); }
             ('"', _) => q = !q,
-            (',', false) => row.push(std::mem::take(&mut f)),
+            (d, false) if d == delim => row.push(std::mem::take(&mut f)),
             ('\r', false) => {}
             ('\n', false) => { row.push(std::mem::take(&mut f)); rows.push(std::mem::take(&mut row)); }
             _ => f.push(c),
@@ -912,7 +915,7 @@ impl Db {
 
     /// Importa itens de um CSV (cabeçalho obrigatório; só `nome` é obrigatório). Linhas inválidas são
     /// reportadas em `erros` sem abortar as demais. Estado: por nome (senão o padrão). Etiquetas: por nome, criadas se faltarem.
-    pub fn import_issues_csv(&self, project_id: &str, csv: &str) -> Result<(usize, Vec<String>), String> {
+    pub fn import_issues_csv(&self, project_id: &str, csv: &str, skip_existing: bool) -> Result<(usize, Vec<String>), String> {
         let rows = parse_csv(csv);
         let head: Vec<String> = rows.first().ok_or("CSV vazio")?.iter().map(|h| h.trim().to_lowercase()).collect();
         let col = |names: &[&str]| head.iter().position(|h| names.contains(&h.as_str()));
@@ -924,6 +927,12 @@ impl Db {
         let c_name = c_name.ok_or("O CSV precisa de uma coluna 'nome'")?;
         self.get_project(project_id)?;
         let mut labels = self.list_labels(project_id).map_err(|e| e.to_string())?;
+        let mut known: std::collections::HashSet<String> = if skip_existing {
+            self.list_issues(&IssueFilter { project_id: Some(project_id.into()), ..Default::default() })?
+                .into_iter().map(|i| i.name.trim().to_lowercase()).collect()
+        } else {
+            Default::default()
+        };
         let (mut ok, mut erros) = (0, Vec::new());
         for (n, row) in rows.iter().enumerate().skip(1) {
             let cell = |c: Option<usize>| {
@@ -932,6 +941,9 @@ impl Db {
                 match v.strip_prefix('\'') { Some(r) if r.starts_with(['=', '+', '-', '@']) => r, _ => v }.to_string()
             };
             if row.iter().all(|c| c.trim().is_empty()) {
+                continue;
+            }
+            if skip_existing && !known.insert(cell(Some(c_name)).to_lowercase()) {
                 continue;
             }
             let mut label_ids = Vec::new();
@@ -2066,13 +2078,17 @@ impl Db {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![Uuid::new_v4().to_string(), project_id, issue_id, verb, field, old_val, new_val, comment, now_iso()],
         );
+        self.emit_webhook(
+            "issue",
+            verb,
+            serde_json::json!({ "project_id": project_id, "issue_id": issue_id, "field": field, "old_value": old_val, "new_value": new_val, "comment": comment }),
+        );
+    }
+
+    /// Enfileira o evento para os webhooks cadastrados (no-op se não houver nenhum).
+    fn emit_webhook(&self, event: &str, action: &str, data: serde_json::Value) {
         if let Some(hooks) = self.get_kv("webhooks").and_then(|s| serde_json::from_str(&s).ok()) {
-            crate::webhook::dispatch(
-                &hooks,
-                "issue",
-                verb,
-                serde_json::json!({ "project_id": project_id, "issue_id": issue_id, "field": field, "old_value": old_val, "new_value": new_val, "comment": comment }),
-            );
+            crate::webhook::dispatch(&hooks, event, action, data);
         }
     }
 
@@ -2577,6 +2593,7 @@ impl Db {
                 params![id, proj.id, name, description.trim(), start, end, now],
             )
             .map_err(|e| e.to_string())?;
+        self.emit_webhook("cycle", "created", serde_json::json!({ "id": id, "project_id": proj.id, "name": name }));
         self.get_cycle(&id)
     }
 
@@ -2606,6 +2623,7 @@ impl Db {
                 params![new_name, new_desc, start, end, now_iso(), cycle_id],
             )
             .map_err(|e| e.to_string())?;
+        self.emit_webhook("cycle", "updated", serde_json::json!({ "id": cycle_id }));
         self.get_cycle(cycle_id)
     }
 
@@ -2617,6 +2635,7 @@ impl Db {
         self.conn
             .execute("UPDATE cycles SET deleted_at = ?1 WHERE id = ?2", params![now_iso(), cycle_id])
             .map_err(|e| e.to_string())?;
+        self.emit_webhook("cycle", "deleted", serde_json::json!({ "id": cycle_id }));
         Ok(())
     }
 
@@ -2846,6 +2865,7 @@ impl Db {
                 params![id, proj.id, name, description.trim(), status, start, target, now],
             )
             .map_err(|e| e.to_string())?;
+        self.emit_webhook("module", "created", serde_json::json!({ "id": id, "project_id": proj.id, "name": name }));
         self.get_module(&id)
     }
 
@@ -2878,6 +2898,7 @@ impl Db {
                 params![new_name, new_desc, new_status, start, target, now_iso(), module_id],
             )
             .map_err(|e| e.to_string())?;
+        self.emit_webhook("module", "updated", serde_json::json!({ "id": module_id }));
         self.get_module(module_id)
     }
 
@@ -2889,6 +2910,7 @@ impl Db {
         self.conn
             .execute("UPDATE modules SET deleted_at = ?1 WHERE id = ?2", params![now_iso(), module_id])
             .map_err(|e| e.to_string())?;
+        self.emit_webhook("module", "deleted", serde_json::json!({ "id": module_id }));
         Ok(())
     }
 
@@ -3413,18 +3435,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn csv_semicolon_skip_existing_and_export_roundtrip() {
+        let db = Db::open_in_memory().unwrap();
+        let pid = db.list_projects(false).unwrap()[0].id.clone();
+        let (ok, _) = db.import_issues_csv(&pid, "nome;prioridade\r\nA;alta\r\nB;baixa\r\nA;alta\r\n", true).unwrap();
+        assert_eq!(ok, 2, "duplicata na mesma planilha é ignorada");
+        let (ok, _) = db.import_issues_csv(&pid, "nome;prioridade\nA;alta\nC;baixa\n", true).unwrap();
+        assert_eq!(ok, 1, "A já existe no projeto");
+        // o que o export gera (aspas, vírgula e quebra de linha na descrição) volta igual no import
+        db.import_issues_csv(&pid, "nome,descricao\nX,\"a, \"\"b\"\"\nlinha2\"\n", false).unwrap();
+        let csv = db.export_issues_csv().unwrap();
+        let db2 = Db::open_in_memory().unwrap();
+        let pid2 = db2.list_projects(false).unwrap()[0].id.clone();
+        let (n, e) = db2.import_issues_csv(&pid2, &csv, false).unwrap();
+        assert!(e.is_empty() && n >= 4, "{e:?} {n}");
+        let x = db2.list_issues(&IssueFilter::default()).unwrap().into_iter().find(|i| i.name == "X").unwrap();
+        // a descrição indexada (stripped) normaliza quebras de linha em espaço
+        assert_eq!(x.description_stripped.trim(), "a, \"b\" linha2");
+    }
+
+    #[test]
     fn csv_import_roundtrip_and_errors() {
         let db = Db::open_in_memory().unwrap();
         let pid = db.list_projects(false).unwrap()[0].id.clone();
         let csv = "nome,prioridade,etiquetas,descricao\r\n\"Tarefa, com vírgula\",alta,\"bug; novo\",\"linha1\nlinha2 \"\"x\"\"\"\r\n,,,\r\n'=cmd,urgent,,\r\n";
-        let (ok, erros) = db.import_issues_csv(&pid, csv).unwrap();
+        let (ok, erros) = db.import_issues_csv(&pid, csv, false).unwrap();
         assert_eq!((ok, erros.len()), (2, 0));
         let issues = db.list_issues(&IssueFilter::default()).unwrap();
         let t = issues.iter().find(|i| i.name == "Tarefa, com vírgula").unwrap();
         assert_eq!(t.priority, "high");
         assert_eq!(t.label_names.len(), 2);
         assert!(issues.iter().any(|i| i.name == "=cmd"));
-        assert!(db.import_issues_csv(&pid, "x,y\n1,2").is_err());
+        assert!(db.import_issues_csv(&pid, "x,y\n1,2", false).is_err());
     }
 
     #[test]

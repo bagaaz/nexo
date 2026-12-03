@@ -1,6 +1,8 @@
 //! Webhooks de saída: POST assinado (HMAC-SHA256) para URLs http(s) configuradas em `app_kv["webhooks"]`.
-//! shortcut: 1 tentativa e sem log de entregas; adicionar retry/log quando alguém depender da entrega.
-use std::sync::{mpsc, OnceLock};
+//! shortcut: o log de entregas fica só em memória (últimas 50, some ao reiniciar); persistir em tabela se precisar de auditoria.
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::Duration;
 
 const K: [u32; 64] = [
@@ -89,6 +91,45 @@ fn deliver(j: &Job) -> Result<u16, String> {
     }
 }
 
+static LOG: Mutex<VecDeque<serde_json::Value>> = Mutex::new(VecDeque::new());
+static PENDING: AtomicUsize = AtomicUsize::new(0);
+
+/// Últimas entregas (mais recente primeiro).
+pub fn recent_deliveries() -> Vec<serde_json::Value> {
+    LOG.lock().map(|l| l.iter().rev().cloned().collect()).unwrap_or_default()
+}
+
+/// Espera as entregas pendentes terminarem (até `max`); usado antes de o processo `nexo-mcp` sair.
+pub fn flush(max: Duration) {
+    let t = std::time::Instant::now();
+    while PENDING.load(Ordering::SeqCst) > 0 && t.elapsed() < max {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// 3 tentativas (espera 1s e 4s); 2xx = sucesso. Registra o resultado no log.
+fn deliver_with_retry(j: &Job) {
+    let mut last = String::new();
+    let mut attempts = 0;
+    for wait in [0u64, 1, 4] {
+        std::thread::sleep(Duration::from_secs(wait));
+        attempts += 1;
+        match deliver(j) {
+            Ok(c) if (200..300).contains(&c) => { last = format!("HTTP {c}"); break; }
+            Ok(c) => last = format!("HTTP {c}"),
+            Err(e) => last = e,
+        }
+    }
+    let ok = last.starts_with("HTTP 2");
+    if !ok {
+        eprintln!("Webhook {} falhou após {attempts} tentativas: {last}", j.url);
+    }
+    if let Ok(mut l) = LOG.lock() {
+        if l.len() >= 50 { l.pop_front(); }
+        l.push_back(serde_json::json!({ "url": j.url, "event": j.event, "ok": ok, "attempts": attempts, "result": last, "at": chrono::Local::now().to_rfc3339() }));
+    }
+}
+
 static TX: OnceLock<mpsc::Sender<Job>> = OnceLock::new();
 
 /// Enfileira o envio para todos os webhooks ativos em `hooks` (array JSON de `{url, secret, active}`).
@@ -98,15 +139,15 @@ pub fn dispatch(hooks: &serde_json::Value, event: &str, action: &str, data: serd
         let (tx, rx) = mpsc::channel::<Job>();
         std::thread::spawn(move || {
             for j in rx {
-                if let Err(e) = deliver(&j) {
-                    eprintln!("Webhook {} falhou: {e}", j.url);
-                }
+                deliver_with_retry(&j);
+                PENDING.fetch_sub(1, Ordering::SeqCst);
             }
         });
         tx
     });
     let body = serde_json::to_vec(&serde_json::json!({ "event": event, "action": action, "data": data })).unwrap_or_default();
     for h in list.iter().filter(|h| h["active"].as_bool().unwrap_or(true)) {
+        PENDING.fetch_add(1, Ordering::SeqCst);
         let _ = tx.send(Job {
             url: h["url"].as_str().unwrap_or_default().into(),
             secret: h["secret"].as_str().unwrap_or_default().into(),
@@ -156,5 +197,30 @@ mod tls_probe {
     fn https_reaches_real_server() {
         let j = super::Job { url: "https://httpbin.org/post".into(), secret: "s".into(), event: "issue".into(), body: b"{}".to_vec() };
         assert_eq!(super::deliver(&j).unwrap(), 200);
+    }
+}
+
+#[cfg(test)]
+mod e2e {
+    use std::io::{Read, Write};
+    #[test]
+    fn issue_creation_dispatches_and_logs() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for c in l.incoming().flatten().take(1) {
+                let mut c = c;
+                let mut b = [0u8; 4096];
+                let _ = c.read(&mut b);
+                let _ = c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+            }
+        });
+        let db = crate::db::Db::open_in_memory().unwrap();
+        db.set_kv("webhooks", &format!(r#"[{{"url":"http://127.0.0.1:{port}/h","secret":"s","active":true}}]"#)).unwrap();
+        let pid = db.list_projects(false).unwrap()[0].id.clone();
+        db.create_issue(crate::db::CreateIssueInput { project_id: pid, name: "X".into(), ..Default::default() }).unwrap();
+        super::flush(std::time::Duration::from_secs(10));
+        let log = super::recent_deliveries();
+        assert!(log.iter().any(|d| d["ok"] == true && d["event"] == "issue"), "{log:?}");
     }
 }

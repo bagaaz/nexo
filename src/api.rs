@@ -256,6 +256,7 @@ fn route_api_v1(
         let save = |h: &Vec<Value>| db.set_kv("webhooks", &Value::Array(h.clone()).to_string());
         return match (method, s.len()) {
             (Method::Get, 1) => (200, Value::Array(hooks), false),
+            (Method::Get, 2) if s[1] == "logs" => (200, Value::Array(crate::webhook::recent_deliveries()), false),
             (Method::Post, 1) => {
                 let url = body["url"].as_str().unwrap_or_default();
                 if !(url.starts_with("http://") || url.starts_with("https://")) {
@@ -279,7 +280,7 @@ fn route_api_v1(
         let (Some(pid), Some(csv)) = (body["project_id"].as_str(), body["csv"].as_str()) else {
             return (400, json!({ "error": "informe project_id e csv" }), false);
         };
-        return match db.import_issues_csv(pid, csv) {
+        return match db.import_issues_csv(pid, csv, body["skip_existing"].as_bool().unwrap_or(false)) {
             Ok((n, erros)) => (200, json!({ "imported": n, "errors": erros }), n > 0),
             Err(e) => (400, json!({ "error": e }), false),
         };
