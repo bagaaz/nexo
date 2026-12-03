@@ -258,8 +258,8 @@ fn route_api_v1(
             (Method::Get, 1) => (200, Value::Array(hooks), false),
             (Method::Post, 1) => {
                 let url = body["url"].as_str().unwrap_or_default();
-                if !url.starts_with("http://") {
-                    return (400, json!({ "error": "url deve começar com http:// (https não é suportado)" }), false);
+                if !(url.starts_with("http://") || url.starts_with("https://")) {
+                    return (400, json!({ "error": "url deve começar com http:// ou https://" }), false);
                 }
                 let hook = json!({
                     "id": uuid::Uuid::new_v4().to_string(), "url": url, "active": true,

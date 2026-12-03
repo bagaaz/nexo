@@ -1,7 +1,5 @@
-//! Webhooks de saída: POST assinado (HMAC-SHA256) para URLs `http://` configuradas em `app_kv["webhooks"]`.
-//! shortcut: só http (sem TLS), 1 tentativa, sem log de entregas; use um proxy local ou suba para ureq+rustls quando precisar de https/retry.
-use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+//! Webhooks de saída: POST assinado (HMAC-SHA256) para URLs http(s) configuradas em `app_kv["webhooks"]`.
+//! shortcut: 1 tentativa e sem log de entregas; adicionar retry/log quando alguém depender da entrega.
 use std::sync::{mpsc, OnceLock};
 use std::time::Duration;
 
@@ -72,24 +70,23 @@ struct Job {
 }
 
 fn deliver(j: &Job) -> Result<u16, String> {
-    let rest = j.url.strip_prefix("http://").ok_or("apenas URLs http:// são suportadas")?;
-    let (host, path) = rest.split_once('/').map(|(h, p)| (h, format!("/{p}"))).unwrap_or((rest, "/".into()));
-    let addr = if host.contains(':') { host.to_string() } else { format!("{host}:80") };
-    let sock = addr.to_socket_addrs().map_err(|e| e.to_string())?.next().ok_or("host inválido")?;
-    let mut s = TcpStream::connect_timeout(&sock, Duration::from_secs(10)).map_err(|e| e.to_string())?;
-    let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
-    let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
-    let head = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nUser-Agent: Nexo\r\nX-Nexo-Event: {}\r\nX-Nexo-Delivery: {}\r\nX-Nexo-Signature: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        j.event,
-        uuid::Uuid::new_v4(),
-        hmac_sha256_hex(j.secret.as_bytes(), &j.body),
-        j.body.len()
-    );
-    s.write_all(head.as_bytes()).and_then(|_| s.write_all(&j.body)).map_err(|e| e.to_string())?;
-    let mut buf = [0u8; 64];
-    let n = s.read(&mut buf).map_err(|e| e.to_string())?;
-    String::from_utf8_lossy(&buf[..n]).split(' ').nth(1).and_then(|c| c.parse().ok()).ok_or_else(|| "resposta inválida".into())
+    if !(j.url.starts_with("http://") || j.url.starts_with("https://")) {
+        return Err("a URL deve começar com http:// ou https://".into());
+    }
+    let r = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .post(&j.url)
+        .set("Content-Type", "application/json")
+        .set("User-Agent", "Nexo")
+        .set("X-Nexo-Event", &j.event)
+        .set("X-Nexo-Delivery", &uuid::Uuid::new_v4().to_string())
+        .set("X-Nexo-Signature", &hmac_sha256_hex(j.secret.as_bytes(), &j.body))
+        .send_bytes(&j.body);
+    match r {
+        Ok(resp) | Err(ureq::Error::Status(_, resp)) => Ok(resp.status()),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 static TX: OnceLock<mpsc::Sender<Job>> = OnceLock::new();
@@ -122,6 +119,7 @@ pub fn dispatch(hooks: &serde_json::Value, event: &str, action: &str, data: serd
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
 
     #[test]
     fn hmac_rfc4231_case2() {
@@ -148,5 +146,15 @@ mod tests {
         let req = t.join().unwrap();
         assert!(req.starts_with("POST /hook HTTP/1.1"));
         assert!(req.contains(&format!("X-Nexo-Signature: {}", hmac_sha256_hex(b"s", &body))));
+    }
+}
+
+#[cfg(test)]
+mod tls_probe {
+    #[test]
+    #[ignore = "precisa de internet"]
+    fn https_reaches_real_server() {
+        let j = super::Job { url: "https://httpbin.org/post".into(), secret: "s".into(), event: "issue".into(), body: b"{}".to_vec() };
+        assert_eq!(super::deliver(&j).unwrap(), 200);
     }
 }
