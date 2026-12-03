@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT="/home/gabriel/projetos/nexo"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export RUSTUP_HOME="$ROOT/.toolchain/rustup"
 export CARGO_HOME="$ROOT/.toolchain/cargo"
 export PATH="$ROOT/.toolchain/bin:$CARGO_HOME/bin:$PATH"
