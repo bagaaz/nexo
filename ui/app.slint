@@ -1135,6 +1135,12 @@ export component AppWindow inherits Window {
     callback delete-current-page();
 
     callback regenerate-api-key();
+    in property <bool> autostart-supported: false;
+    in-out property <bool> autostart: false;
+    callback set-autostart(bool);
+    callback quit-app();
+    callback hide-to-tray();
+    in-out property <bool> tray-hint-open: false;
     callback export-data();
     callback backup-now();
     callback update-palette-query(string);
@@ -1467,6 +1473,14 @@ export component AppWindow inherits Window {
                             on-dark: true;
                             btn-height: 26px;
                             clicked => { root.toggle-theme(); }
+                        }
+                        PropelButton {
+                            icon: "close";
+                            label: "";
+                            variant: "ghost";
+                            on-dark: true;
+                            btn-height: 26px;
+                            clicked => { root.quit-app(); }
                         }
                     }
                 }
@@ -3427,6 +3441,17 @@ export component AppWindow inherits Window {
                                             toggled => { root.toggle-theme(); }
                                         }
                                     }
+                                    if root.autostart-supported : HorizontalLayout {
+                                        alignment: start;
+                                        cross-axis-alignment: center;
+                                        spacing: 10px;
+                                        Text { width: 150px; text: "Inicialização:"; color: Theme.txt-secondary; vertical-alignment: center; }
+                                        PropelSwitch {
+                                            text: "Iniciar com o Windows (na bandeja)";
+                                            checked: root.autostart;
+                                            toggled => { root.set-autostart(!root.autostart); }
+                                        }
+                                    }
                                     HorizontalLayout {
                                         spacing: 10px;
                                         Text { width: 150px; text: "Arquivo SQLite (WAL):"; color: Theme.txt-secondary; vertical-alignment: center; }
@@ -4283,6 +4308,41 @@ export component AppWindow inherits Window {
                                 );
                             }
                         }
+                    }
+                }
+            }
+        }
+
+        // ==================== AVISO: O APP CONTINUA NA BANDEJA ====================
+        if root.tray-hint-open : Rectangle {
+            width: 100%;
+            height: 100%;
+            background: Theme.bg-backdrop;
+            TouchArea {}
+            Rectangle {
+                width: Math.min(440px, parent.width - 40px);
+                height: 190px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 3;
+                border-radius: 12px;
+                border-width: 1px;
+                border-color: Theme.border-strong;
+                background: Theme.bg-surface-2;
+                VerticalLayout {
+                    padding: 20px;
+                    spacing: 12px;
+                    Text { text: "O Nexo continua na bandeja"; font-size: 15px; font-weight: 600; color: Theme.txt-primary; }
+                    Text {
+                        text: "Ao fechar a janela, o Nexo segue rodando em segundo plano (API e MCP no ar). Para reabrir, clique no ícone perto do relógio. Para encerrar de vez, use \"Sair\" no menu do ícone ou o botão ✕ no rodapé da barra lateral.";
+                        wrap: word-wrap;
+                        color: Theme.txt-secondary;
+                        font-size: 12.5px;
+                    }
+                    HorizontalLayout {
+                        alignment: end;
+                        spacing: 8px;
+                        PropelButton { label: "Sair de vez"; variant: "ghost"; btn-height: 30px; clicked => { root.quit-app(); } }
+                        PropelButton { label: "Minimizar para a bandeja"; variant: "primary"; btn-height: 30px; clicked => { root.tray-hint-open = false; root.hide-to-tray(); } }
                     }
                 }
             }

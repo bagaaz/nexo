@@ -2160,6 +2160,31 @@ fn main() {
         });
     }
 
+    #[cfg(windows)]
+    {
+        const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+        let reg = |args: &[&str]| std::process::Command::new("reg").args(args).creation_flags(0x0800_0000).output().map(|o| o.status.success()).unwrap_or(false);
+        use std::os::windows::process::CommandExt;
+        ui.set_autostart_supported(true);
+        ui.set_autostart(reg(&["query", KEY, "/v", "Nexo"]));
+        let w = ui.as_weak();
+        ui.on_set_autostart(move |on| {
+            let exe = std::env::current_exe().map(|p| format!("\"{}\" --tray", p.display())).unwrap_or_default();
+            let ok = if on { reg(&["add", KEY, "/v", "Nexo", "/t", "REG_SZ", "/d", &exe, "/f"]) } else { reg(&["delete", KEY, "/v", "Nexo", "/f"]) };
+            if let Some(app) = w.upgrade() {
+                if ok { app.set_autostart(on); } else { notify(&app, "Não foi possível alterar a inicialização automática.", true); }
+            }
+        });
+    }
+    ui.on_quit_app(|| { let _ = slint::quit_event_loop(); });
+    {
+        let c = ctrl.clone();
+        let w = ui.as_weak();
+        ui.on_hide_to_tray(move || {
+            let _ = c.borrow().db.set_kv("tray_hint_shown", "1");
+            if let Some(app) = w.upgrade() { let _ = app.hide(); }
+        });
+    }
     // shortcut: bandeja só no Windows (no Linux faltam gtk/appindicator para compilar); lá, fechar a janela encerra o app.
     #[cfg(windows)]
     {
@@ -2174,7 +2199,15 @@ fn main() {
         });
         if tray.is_some() {
             // Com a bandeja ativa, fechar a janela só a esconde: API e MCP continuam no ar.
-            ui.window().on_close_requested(|| slint::CloseRequestResponse::HideWindow);
+            // Na primeira vez, em vez de esconder em silêncio, pergunta (o aviso fica registrado no banco).
+            let (c, w2) = (ctrl.clone(), ui.as_weak());
+            ui.window().on_close_requested(move || {
+                if c.borrow().db.get_kv("tray_hint_shown").is_some() {
+                    return slint::CloseRequestResponse::HideWindow;
+                }
+                if let Some(u) = w2.upgrade() { u.set_tray_hint_open(true); }
+                slint::CloseRequestResponse::KeepWindowShown
+            });
             let w = ui.as_weak();
             let (open_id, quit_id) = (open.id().clone(), quit.id().clone());
             let poll = slint::Timer::default();
@@ -2187,7 +2220,10 @@ fn main() {
                     if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e { show(); }
                 }
             });
-            ui.show().expect("Erro ao exibir a janela");
+            // --tray (usado na inicialização com o Windows): começa só na bandeja, sem abrir a janela.
+            if !args.iter().any(|a| a == "--tray") {
+                ui.show().expect("Erro ao exibir a janela");
+            }
             slint::run_event_loop_until_quit().expect("Erro ao executar loop da interface Slint");
             drop(tray);
             return;

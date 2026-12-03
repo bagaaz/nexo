@@ -445,7 +445,7 @@ fn main() {
         let launch = msg_box(
             "Instalação Concluída — Nexo",
             &format!(
-                "Nexo v{VERSION} instalado com sucesso em:\n{dir_display}\n\nDeseja iniciar o Nexo agora?"
+                "Nexo v{VERSION} instalado com sucesso em:\n{dir_display}\n\nDica: ao fechar a janela, o Nexo continua na bandeja do sistema (perto do relógio). Para encerrar de vez, clique com o botão direito no ícone e escolha Sair.\n\nDeseja iniciar o Nexo agora?"
             ),
             0x44,
         );

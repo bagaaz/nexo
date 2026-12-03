@@ -49,6 +49,8 @@ Os pacotes prontos para **Windows (x64)** e **Linux (x64)** são gerados na past
 
 ---
 
+> **Bandeja do sistema (Windows):** fechar a janela não encerra o Nexo, ele segue em segundo plano com a API e o MCP no ar. Para reabrir, clique no ícone perto do relógio. Para encerrar de vez, use **Sair** no menu do ícone ou o botão ✕ no rodapé da barra lateral.
+
 ## Atalhos de Teclado
 
 | Atalho | Ação |
