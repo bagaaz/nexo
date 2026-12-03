@@ -2160,6 +2160,39 @@ fn main() {
         });
     }
 
+    // shortcut: bandeja só no Windows (no Linux faltam gtk/appindicator para compilar); lá, fechar a janela encerra o app.
+    #[cfg(windows)]
+    {
+        use tray_icon::{menu::{Menu, MenuEvent, MenuItem}, Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+        let open = MenuItem::new("Abrir Nexo", true, None);
+        let quit = MenuItem::new("Sair", true, None);
+        let menu = Menu::new();
+        let _ = menu.append_items(&[&open, &quit]);
+        // O ícone vem do recurso 1 embutido no .exe (assets/app.rc).
+        let tray = Icon::from_resource(1, Some((32, 32))).ok().and_then(|icon| {
+            TrayIconBuilder::new().with_menu(Box::new(menu)).with_menu_on_left_click(false).with_tooltip("Nexo").with_icon(icon).build().ok()
+        });
+        if tray.is_some() {
+            // Com a bandeja ativa, fechar a janela só a esconde: API e MCP continuam no ar.
+            ui.window().on_close_requested(|| slint::CloseRequestResponse::HideWindow);
+            let w = ui.as_weak();
+            let (open_id, quit_id) = (open.id().clone(), quit.id().clone());
+            let poll = slint::Timer::default();
+            poll.start(slint::TimerMode::Repeated, std::time::Duration::from_millis(150), move || {
+                let show = || if let Some(u) = w.upgrade() { let _ = u.show(); };
+                while let Ok(e) = MenuEvent::receiver().try_recv() {
+                    if e.id == open_id { show(); } else if e.id == quit_id { let _ = slint::quit_event_loop(); }
+                }
+                while let Ok(e) = TrayIconEvent::receiver().try_recv() {
+                    if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e { show(); }
+                }
+            });
+            ui.show().expect("Erro ao exibir a janela");
+            slint::run_event_loop_until_quit().expect("Erro ao executar loop da interface Slint");
+            drop(tray);
+            return;
+        }
+    }
     ui.run().expect("Erro ao executar loop da interface Slint");
 }
 
