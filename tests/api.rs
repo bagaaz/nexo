@@ -1,0 +1,125 @@
+//! Integração: sobe o servidor HTTP de verdade (porta efêmera, banco temporário) e fala com ele via ureq.
+use nexo::api::spawn_http_server;
+use nexo::db::Db;
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+struct Srv { base: String, key: String }
+
+fn start(tag: &str) -> Srv {
+    let path = std::env::temp_dir().join(format!("nexo-test-{tag}-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let key = Db::open(&path).unwrap().get_settings().api_key;
+    let port = spawn_http_server(path, 0, Arc::new(|| {})).unwrap();
+    Srv { base: format!("http://127.0.0.1:{port}"), key }
+}
+
+impl Srv {
+    fn call(&self, method: &str, path: &str, key: Option<&str>, body: Option<Value>) -> (u16, Value) {
+        let mut r = ureq::request(method, &format!("{}{path}", self.base));
+        if let Some(k) = key { r = r.set("X-API-Key", k); }
+        let res = match body {
+            Some(b) => r.send_string(&b.to_string()),
+            None => r.call(),
+        };
+        let res = match res { Ok(r) => r, Err(ureq::Error::Status(_, r)) => r, Err(e) => panic!("{e}") };
+        let s = res.status();
+        (s, serde_json::from_str(&res.into_string().unwrap()).unwrap_or(Value::Null))
+    }
+    fn api(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+        self.call(method, &format!("/api/v1/workspaces/local{path}"), Some(&self.key.clone()), body)
+    }
+}
+
+#[test]
+fn auth_health_and_bad_requests() {
+    let s = start("auth");
+    assert_eq!(s.call("GET", "/health", None, None).0, 200);
+    assert_eq!(s.call("GET", "/api/v1/users/me/", Some("chave-errada"), None).0, 401);
+    assert_eq!(s.call("GET", "/api/v1/users/me/", Some(&s.key), None).0, 200);
+    assert_eq!(s.call("GET", "/api/v1/nada/", Some(&s.key), None).0, 404);
+    assert_eq!(s.call("POST", "/api/v1/webhooks/", Some(&s.key), Some(json!({"url": "ftp://x"}))).0, 400);
+}
+
+#[test]
+fn project_issue_lifecycle_and_pagination() {
+    let s = start("issues");
+    let (st, p) = s.api("POST", "/projects/", Some(json!({"name": "Teste", "identifier": "TST"})));
+    assert_eq!(st, 201, "{p}");
+    let pid = p["id"].as_str().unwrap().to_string();
+    // identificador duplicado e nome vazio são rejeitados
+    assert_eq!(s.api("POST", "/projects/", Some(json!({"name": "Outro", "identifier": "TST"}))).0, 400);
+    assert_eq!(s.api("POST", "/projects/", Some(json!({"name": "", "identifier": "ZZZ"}))).0, 400);
+
+    for i in 1..=3 {
+        let (st, _) = s.api("POST", &format!("/projects/{pid}/work-items/"), Some(json!({"name": format!("Item {i}"), "priority": "high"})));
+        assert_eq!(st, 201);
+    }
+    assert_eq!(s.api("POST", &format!("/projects/{pid}/work-items/"), Some(json!({"name": ""}))).0, 400);
+
+    let (_, page) = s.api("GET", &format!("/projects/{pid}/work-items/?per_page=2"), None);
+    assert_eq!(page["total_count"], 3);
+    assert_eq!(page["count"], 2);
+    assert_eq!(page["next_page_results"], true);
+    let (_, page2) = s.api("GET", &format!("/projects/{pid}/work-items/?per_page=2&cursor=2:1:0"), None);
+    assert_eq!(page2["count"], 1);
+    assert_eq!(page2["next_page_results"], false);
+
+    // chave legível + busca FTS + filtro de prioridade
+    let (st, one) = s.api("GET", "/work-items/TST-2/", None);
+    assert_eq!(st, 200);
+    assert_eq!(one["name"], "Item 2");
+    assert_eq!(s.api("GET", "/work-items/TST-99/", None).0, 404);
+    let (_, found) = s.api("GET", &format!("/work-items/search/?search=Item&project_id={pid}"), None);
+    assert_eq!(found["issues"].as_array().unwrap().len(), 3);
+    let (_, none) = s.api("GET", &format!("/projects/{pid}/work-items/?priority=urgent"), None);
+    assert_eq!(none["total_count"], 0);
+
+    // projeto inexistente
+    assert_eq!(s.api("GET", "/projects/nao-existe/", None).0, 404);
+}
+
+#[test]
+fn csv_import_export_and_json_body_validation() {
+    let s = start("csv");
+    let (_, p) = s.api("POST", "/projects/", Some(json!({"name": "Csv", "identifier": "CSV"})));
+    let pid = p["id"].as_str().unwrap();
+    let (st, r) = s.call("POST", "/api/v1/import/", Some(&s.key), Some(json!({"project_id": pid, "csv": "nome;prioridade\nA;alta\nB;baixa\n"})));
+    assert_eq!((st, r["imported"].clone()), (200, json!(2)));
+    assert_eq!(s.call("POST", "/api/v1/import/", Some(&s.key), Some(json!({"csv": "x"}))).0, 400);
+    let (st, ex) = s.call("GET", "/api/v1/export/", Some(&s.key), None);
+    assert_eq!(st, 200);
+    assert!(ex.is_object());
+    // corpo não-JSON
+    let res = ureq::post(&format!("{}/api/v1/import/", s.base)).send_string("{quebrado");
+    assert!(matches!(res, Err(ureq::Error::Status(400, _))));
+}
+
+#[test]
+fn webhooks_crud() {
+    let s = start("hooks");
+    let (st, h) = s.call("POST", "/api/v1/webhooks/", Some(&s.key), Some(json!({"url": "http://127.0.0.1:9/x"})));
+    assert_eq!(st, 201);
+    assert!(!h["secret"].as_str().unwrap().is_empty());
+    let (_, list) = s.call("GET", "/api/v1/webhooks/", Some(&s.key), None);
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(s.call("DELETE", &format!("/api/v1/webhooks/{}/", h["id"].as_str().unwrap()), Some(&s.key), None).0, 204);
+    let (_, list) = s.call("GET", "/api/v1/webhooks/", Some(&s.key), None);
+    assert!(list.as_array().unwrap().is_empty());
+}
+
+#[test]
+fn mcp_over_http() {
+    let s = start("mcp");
+    let rpc = |v: Value| s.call("POST", "/mcp", Some(&s.key), Some(v));
+    let (st, init) = rpc(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
+    assert_eq!(st, 200);
+    assert!(init["result"].is_object(), "{init}");
+    let (_, tools) = rpc(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
+    let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+    for n in ["project", "workitem", "get_pql_reference"] { assert!(names.contains(&n), "falta {n}"); }
+    // notificação não tem resposta
+    assert_eq!(rpc(json!({"jsonrpc":"2.0","method":"notifications/initialized"})).0, 202);
+    let (_, bad) = rpc(json!({"jsonrpc":"2.0","id":3,"method":"nao/existe"}));
+    assert_eq!(bad["error"]["code"], -32601);
+}

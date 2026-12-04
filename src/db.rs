@@ -3126,7 +3126,11 @@ fn append_pql_clauses(pql: &str, sql: &mut String, binds: &mut Vec<String>) -> R
     }
     let today = Utc::now().format("%Y-%m-%d").to_string();
     // Divide por AND preservando simplicidade e clareza
-    for part in split_case_insensitive_and(trimmed) {
+    let parts = split_case_insensitive_and(trimmed);
+    if parts == ["OR"] {
+        return Err("OR ainda não é suportado no PQL; use apenas AND (ou IN para vários valores do mesmo campo).".into());
+    }
+    for part in parts {
         let mut clause = part.trim();
         while clause.starts_with('(') && clause.ends_with(')') && clause.len() >= 2 {
             clause = clause[1..clause.len() - 1].trim();
@@ -3239,8 +3243,16 @@ fn split_case_insensitive_and(s: &str) -> Vec<String> {
     let mut cur = String::new();
     let tokens: Vec<&str> = s.split_whitespace().collect();
     let mut idx = 0;
+    let mut in_quote = false;
     while idx < tokens.len() {
-        if tokens[idx].eq_ignore_ascii_case("AND") {
+        let is_and = !in_quote && tokens[idx].eq_ignore_ascii_case("AND");
+        if !is_and && tokens[idx].matches('"').count() % 2 == 1 {
+            in_quote = !in_quote;
+        }
+        if !in_quote && tokens[idx].eq_ignore_ascii_case("OR") {
+            return vec!["OR".into()]; // sinaliza OR fora de aspas; append_pql_clauses devolve erro claro
+        }
+        if is_and {
             parts.push(cur.trim().to_string());
             cur.clear();
         } else {
@@ -3633,5 +3645,94 @@ mod tests {
         assert_eq!(mask_hex_color("009ff5"), "#009FF5");
         assert!(validate_hex_color("#009FF5").is_ok());
         assert!(validate_hex_color("#12").is_err());
+    }
+
+    /// Monta um projeto com itens de perfis diferentes e devolve as chaves que o PQL retorna.
+    fn pql_fixture() -> (Db, String) {
+        let db = Db::open_in_memory().unwrap();
+        let p = db.create_project("Pql", "PQL", "", "🧪").unwrap();
+        let st = db.list_states(&p.id).unwrap();
+        let done = st.iter().find(|s| s.group == "completed").unwrap().id.clone();
+        let label = db.create_label(&p.id, "bug", "#ff0000", "", None).unwrap().id;
+        let mk = |name: &str, prio: &str, due: Option<&str>| {
+            db.create_issue(CreateIssueInput {
+                project_id: p.id.clone(),
+                name: name.into(),
+                priority: Some(prio.into()),
+                target_date: due.map(String::from),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let a = mk("Corrigir login", "urgent", Some("2000-01-01")); // PQL-1 atrasado
+        let b = mk("Escrever docs", "low", Some("2999-01-01")); // PQL-2 no futuro
+        let c = mk("Deploy \"final\"", "high", None); // PQL-3
+        db.update_issue(&b.id, UpdateIssueInput { state: Some(done), ..Default::default() }).unwrap(); // PQL-2 concluído
+        db.update_issue(&a.id, UpdateIssueInput { labels: Some(vec![label]), ..Default::default() }).unwrap();
+        db.create_issue(CreateIssueInput { project_id: p.id.clone(), name: "Filho".into(), parent: Some(c.id.clone()), ..Default::default() }).unwrap(); // PQL-4
+        (db, p.id)
+    }
+
+    fn pql_keys(db: &Db, pid: &str, pql: &str) -> Result<Vec<String>, String> {
+        let mut k: Vec<String> = db
+            .list_issues(&IssueFilter { project_id: Some(pid.into()), pql: Some(pql.into()), ..Default::default() })?
+            .into_iter()
+            .map(|i| i.key)
+            .collect();
+        k.sort();
+        Ok(k)
+    }
+
+    #[test]
+    fn pql_predicates_and_comparisons() {
+        let (db, pid) = pql_fixture();
+        let q = |s: &str| pql_keys(&db, &pid, s).unwrap();
+        assert_eq!(q(""), ["PQL-1", "PQL-2", "PQL-3", "PQL-4"]);
+        assert_eq!(q("priority = \"urgent\""), ["PQL-1"]);
+        assert_eq!(q("priority != 'urgent'"), ["PQL-2", "PQL-3", "PQL-4"]);
+        assert_eq!(q("priority IN (high, low)"), ["PQL-2", "PQL-3"]);
+        assert_eq!(q("stateGroup IN closedStates()"), ["PQL-2"]);
+        assert_eq!(q("stateGroup IN openStates()"), ["PQL-1", "PQL-3", "PQL-4"]);
+        assert_eq!(q("stateGroup = completed"), ["PQL-2"]);
+        assert_eq!(q("isOverdue()"), ["PQL-1"]); // o concluído com prazo futuro e o sem prazo não contam
+        assert_eq!(q("dueDate < today()"), ["PQL-1"]);
+        assert_eq!(q("dueDate >= today()"), ["PQL-2"]);
+        assert_eq!(q("hasNoLabel()"), ["PQL-2", "PQL-3", "PQL-4"]);
+        assert_eq!(q("isTopLevel()"), ["PQL-1", "PQL-2", "PQL-3"]);
+        assert_eq!(q("isSubWorkItem()"), ["PQL-4"]);
+        assert_eq!(q("id = \"PQL-3\""), ["PQL-3"]);
+        assert_eq!(q("title ~ login"), ["PQL-1"]);
+        assert_eq!(q("title ~ \"Corrigir login\""), ["PQL-1"], "valor com espaço entre aspas");
+        assert_eq!(q("title ~ \"login AND docs\""), Vec::<String>::new(), "AND dentro de aspas faz parte do valor");
+        assert_eq!(q("title ~ \"Deploy\" AND title ~ \"final\""), ["PQL-3"]);
+        assert_eq!(q("isOverdue() and priority = urgent"), ["PQL-1"], "and em minúsculas e predicado");
+    }
+
+    #[test]
+    fn pql_and_combinations_and_parentheses() {
+        let (db, pid) = pql_fixture();
+        let q = |s: &str| pql_keys(&db, &pid, s).unwrap();
+        assert_eq!(q("(priority = high) AND (stateGroup IN openStates())"), ["PQL-3"]);
+        assert_eq!(q("priority = high AND priority = low"), Vec::<String>::new());
+        assert_eq!(q("isTopLevel() AND stateGroup IN openStates() AND hasNoLabel()"), ["PQL-3"]);
+    }
+
+    #[test]
+    fn pql_errors_are_explicit_and_safe() {
+        let (db, pid) = pql_fixture();
+        for bad in ["foo = 1", "priority", "stateGroup IN ()", "dueDate ? 3", "x = 1; DROP TABLE issues"] {
+            assert!(pql_keys(&db, &pid, bad).is_err(), "deveria falhar: {bad}");
+        }
+        // injeção vai como parâmetro, não como SQL: nada casa e a tabela segue intacta
+        assert_eq!(pql_keys(&db, &pid, "title ~ \"'; DROP TABLE issues; --\"").unwrap(), Vec::<String>::new());
+        assert_eq!(pql_keys(&db, &pid, "").unwrap().len(), 4);
+    }
+
+    #[test]
+    fn pql_or_is_rejected_not_silently_wrong() {
+        // OR não é suportado: tem que dar erro, nunca devolver resultado errado
+        let (db, pid) = pql_fixture();
+        let r = pql_keys(&db, &pid, "priority = urgent OR priority = low");
+        assert!(r.is_err(), "OR devolveu {r:?}");
     }
 }
