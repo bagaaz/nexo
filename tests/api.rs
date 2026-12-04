@@ -240,3 +240,232 @@ fn modules_lifecycle_and_membership() {
     // item inexistente
     assert_eq!(s.api("POST", &format!("{base}{m2_id}/module-issues/"), Some(json!({"issues": ["nao-existe"]}))).0, 400);
 }
+
+fn id(v: &Value) -> String { v["id"].as_str().unwrap_or_else(|| panic!("sem id em {v}")).into() }
+
+#[test]
+fn pages_workspace_and_project_scope() {
+    let s = start("pages");
+    let pid = project(&s, "PGS");
+    let (st, w) = s.api("POST", "/pages/", Some(json!({"name": "Wiki geral", "description_html": "<p>oi</p>"})));
+    assert_eq!(st, 201, "{w}");
+    let (st, pp) = s.api("POST", &format!("/projects/{pid}/pages/"), Some(json!({"name": "Do projeto"})));
+    assert_eq!(st, 201);
+    // sem nome usa o título padrão
+    let (_, sem) = s.api("POST", "/pages/", Some(json!({})));
+    assert_eq!(sem["name"], "Página sem título");
+
+    // a lista do projeto só tem as dele; a do workspace traz todas
+    let names = |v: Value| -> Vec<String> { v["results"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap().into()).collect() };
+    let proj = names(s.api("GET", &format!("/projects/{pid}/pages/"), None).1);
+    assert_eq!(proj, ["Do projeto"]);
+    let ws = names(s.api("GET", "/pages/", None).1);
+    assert!(ws.contains(&"Wiki geral".to_string()) && ws.contains(&"Do projeto".to_string()), "{ws:?}");
+
+    // sub-página
+    let (st, filha) = s.api("POST", "/pages/", Some(json!({"name": "Filha", "parent_id": id(&w)})));
+    assert_eq!(st, 201);
+    assert_eq!(filha["parent_id"], json!(id(&w)));
+
+    // editar e ler
+    let (st, up) = s.api("PATCH", &format!("/pages/{}/", id(&w)), Some(json!({"name": "Wiki v2", "description_html": "<p>novo</p>"})));
+    assert_eq!((st, up["name"].clone()), (200, json!("Wiki v2")));
+    assert_eq!(s.api("GET", &format!("/pages/{}/", id(&w)), None).1["description_html"], "<p>novo</p>");
+
+    // apagar; depois 404
+    assert_eq!(s.api("DELETE", &format!("/pages/{}/", id(&pp)), None).0, 204);
+    assert_eq!(s.api("GET", &format!("/pages/{}/", id(&pp)), None).0, 404);
+    assert_eq!(s.api("PATCH", "/pages/nao-existe/", Some(json!({"name": "x"}))).0, 400);
+}
+
+#[test]
+fn states_and_labels_crud() {
+    let s = start("statelabel");
+    let pid = project(&s, "STL");
+    let sb = format!("/projects/{pid}/states/");
+    let (_, list) = s.api("GET", &sb, None);
+    assert_eq!(list["total_count"], 5, "5 estados padrão");
+
+    let (st, rev) = s.api("POST", &sb, Some(json!({"name": "Em revisão", "group": "started", "color": "#123456"})));
+    assert_eq!(st, 201, "{rev}");
+    assert_eq!(s.api("POST", &sb, Some(json!({"name": ""}))).0, 400);
+    let (st, up) = s.api("PATCH", &format!("{sb}{}/", id(&rev)), Some(json!({"name": "Revisão"})));
+    assert_eq!((st, up["name"].clone()), (200, json!("Revisão")));
+    assert_eq!(s.api("GET", &format!("{sb}{}/", id(&rev)), None).0, 200);
+    assert_eq!(s.api("GET", &format!("{sb}nao-existe/"), None).0, 404);
+
+    // estado em uso não pode ser apagado; livre pode
+    let (_, i) = s.api("POST", &format!("/projects/{pid}/work-items/"), Some(json!({"name": "X", "state": id(&rev)})));
+    assert_eq!(s.api("DELETE", &format!("{sb}{}/", id(&rev)), None).0, 400);
+    s.api("DELETE", &format!("/projects/{pid}/work-items/{}/", id(&i)), None);
+    assert_eq!(s.api("DELETE", &format!("{sb}{}/", id(&rev)), None).0, 204);
+
+    // etiquetas, com pai
+    let lb = format!("/projects/{pid}/labels/");
+    let (st, bug) = s.api("POST", &lb, Some(json!({"name": "bug", "color": "#ff0000"})));
+    assert_eq!(st, 201, "{bug}");
+    let (st, sub) = s.api("POST", &lb, Some(json!({"name": "crítico", "parent": id(&bug)})));
+    assert_eq!(st, 201, "{sub}");
+    assert_eq!(s.api("POST", &lb, Some(json!({"name": ""}))).0, 400);
+    assert_eq!(s.api("POST", &lb, Some(json!({"name": "bug"}))).0, 400, "nome repetido");
+    assert_eq!(s.api("POST", &lb, Some(json!({"name": "BUG"}))).0, 400, "sem diferenciar maiúsculas");
+    assert_eq!(s.api("PATCH", &format!("{lb}{}/", id(&sub)), Some(json!({"name": "bug"}))).0, 400, "renomear para nome existente");
+    assert_eq!(s.api("PATCH", &format!("{lb}{}/", id(&bug)), Some(json!({"name": "Bug"}))).0, 200, "mudar só a caixa do próprio nome");
+    let (st, up) = s.api("PATCH", &format!("{lb}{}/", id(&bug)), Some(json!({"color": "#00ff00"})));
+    assert_eq!((st, up["color"].clone()), (200, json!("#00ff00")));
+    assert_eq!(s.api("GET", &lb, None).1["total_count"], 2);
+    assert_eq!(s.api("DELETE", &format!("{lb}{}/", id(&sub)), None).0, 204);
+    assert_eq!(s.api("GET", &lb, None).1["total_count"], 1);
+}
+
+#[test]
+fn issue_update_comments_links_activities() {
+    let s = start("issuesub");
+    let pid = project(&s, "ISS");
+    let ib = format!("/projects/{pid}/work-items/");
+    let (_, states) = s.api("GET", &format!("/projects/{pid}/states/"), None);
+    let done = states["results"].as_array().unwrap().iter().find(|x| x["group"] == "completed").unwrap()["id"].as_str().unwrap().to_string();
+    let (_, it) = s.api("POST", &ib, Some(json!({"name": "Tarefa", "start_date": "2030-01-01", "target_date": "2030-02-01"})));
+    let iid = id(&it);
+
+    // PATCH: ausente mantém, null limpa; estado concluído preenche completed_at
+    let (st, up) = s.api("PATCH", &format!("{ib}{iid}/"), Some(json!({"target_date": null, "priority": "urgent", "state": done})));
+    assert_eq!(st, 200, "{up}");
+    assert_eq!(up["target_date"], Value::Null);
+    assert_eq!(up["start_date"], "2030-01-01");
+    assert_eq!(up["priority"], "urgent");
+    assert!(!up["completed_at"].is_null());
+    assert_eq!(s.api("PATCH", &format!("{ib}nao-existe/"), Some(json!({"name": "x"}))).0, 400);
+
+    // comentários
+    let cb = format!("{ib}{iid}/comments/");
+    let (st, c) = s.api("POST", &cb, Some(json!({"comment_html": "<p>primeiro</p>"})));
+    assert_eq!(st, 201, "{c}");
+    assert_eq!(s.api("POST", &cb, Some(json!({"comment_html": ""}))).0, 400);
+    let (st, c2) = s.api("PATCH", &format!("{cb}{}/", id(&c)), Some(json!({"comment_html": "<p>editado</p>"})));
+    assert_eq!((st, c2["comment_html"].clone()), (200, json!("<p>editado</p>")));
+    assert_eq!(s.api("GET", &cb, None).1["total_count"], 1);
+    assert_eq!(s.api("DELETE", &format!("{cb}{}/", id(&c)), None).0, 204);
+    assert_eq!(s.api("GET", &cb, None).1["total_count"], 0);
+
+    // links
+    let lb = format!("{ib}{iid}/links/");
+    let (st, l) = s.api("POST", &lb, Some(json!({"title": "Doc", "url": "https://exemplo.com"})));
+    assert_eq!(st, 201, "{l}");
+    assert_eq!(s.api("POST", &lb, Some(json!({"title": "Ruim", "url": ""}))).0, 400);
+    assert_eq!(s.api("GET", &lb, None).1["total_count"], 1);
+    assert_eq!(s.api("DELETE", &format!("{lb}{}/", id(&l)), None).0, 204);
+    assert_eq!(s.api("GET", &lb, None).1["total_count"], 0);
+
+    // atividades registram as mudanças
+    let (st, acts) = s.api("GET", &format!("{ib}{iid}/activities/"), None);
+    assert_eq!(st, 200);
+    assert!(acts["total_count"].as_u64().unwrap() >= 2, "{acts}");
+
+    // sub-recurso desconhecido e método errado
+    assert_eq!(s.api("GET", &format!("{ib}{iid}/foo/"), None).0, 404);
+    assert_eq!(s.api("PUT", &cb, Some(json!({}))).0, 405);
+
+    // apagar o item some em todos os caminhos
+    assert_eq!(s.api("DELETE", &format!("{ib}{iid}/"), None).0, 204);
+    assert_eq!(s.api("GET", &format!("{ib}{iid}/"), None).0, 404);
+    assert_eq!(s.api("GET", "/work-items/ISS-1/", None).0, 404);
+}
+
+#[test]
+fn relations_parent_and_estimates() {
+    let s = start("rel");
+    let pid = project(&s, "REL");
+    let ib = format!("/projects/{pid}/work-items/");
+    let (a, b, c) = (item(&s, &pid, "A"), item(&s, &pid, "B"), item(&s, &pid, "C"));
+
+    // relação aparece nos dois lados com o tipo inverso e marca bloqueio
+    let rb = |x: &str| format!("{ib}{x}/relations/");
+    let (st, r) = s.api("POST", &rb(&a), Some(json!({"relation_type": "blocking", "related_issue": b})));
+    assert_eq!(st, 201, "{r}");
+    assert_eq!(s.api("GET", &rb(&a), None).1[0]["relation_type"], "blocking");
+    assert_eq!(s.api("GET", &rb(&b), None).1[0]["relation_type"], "blocked_by");
+    assert_eq!(s.api("GET", &format!("{ib}{b}/"), None).1["is_blocked"], true);
+    // inválidas: sem alvo, tipo inexistente, auto-relação, duplicada
+    assert_eq!(s.api("POST", &rb(&a), Some(json!({"relation_type": "blocking"}))).0, 400);
+    assert_eq!(s.api("POST", &rb(&a), Some(json!({"relation_type": "amigo", "related_issue": c}))).0, 400);
+    assert_eq!(s.api("POST", &rb(&a), Some(json!({"relation_type": "relates_to", "related_issue": a}))).0, 400);
+    assert_eq!(s.api("POST", &rb(&b), Some(json!({"relation_type": "relates_to", "related_issue": a}))).0, 400);
+    assert_eq!(s.api("DELETE", &format!("{}{b}/", rb(&a)), None).0, 204);
+    assert_eq!(s.api("GET", &format!("{ib}{b}/"), None).1["is_blocked"], false);
+    assert_eq!(s.api("DELETE", &format!("{}{b}/", rb(&a)), None).0, 404);
+
+    // sub-item: pai por PATCH; ciclo de pais é recusado
+    let (st, _) = s.api("PATCH", &format!("{ib}{b}/"), Some(json!({"parent": a})));
+    assert_eq!(st, 200);
+    assert_eq!(s.api("PATCH", &format!("{ib}{a}/"), Some(json!({"parent": b}))).0, 400, "A pai de B e B pai de A");
+    let (_, top) = s.api("GET", &format!("{ib}?pql=isSubWorkItem()"), None);
+    assert_eq!(top["total_count"], 1);
+
+    // estimativas
+    let eb = format!("/projects/{pid}/estimates/");
+    assert_eq!(s.api("GET", &eb, None).1["type"], "none");
+    let (st, e) = s.api("POST", &eb, Some(json!({"type": "fibonacci"})));
+    assert_eq!(st, 200, "{e}");
+    assert!(e["points"].as_array().unwrap().contains(&json!("8")));
+    assert_eq!(s.api("POST", &eb, Some(json!({"type": "xpto"}))).0, 400);
+    assert_eq!(s.api("PATCH", &format!("{ib}{a}/"), Some(json!({"estimate_point": "8"}))).0, 200);
+    assert_eq!(s.api("PATCH", &format!("{ib}{a}/"), Some(json!({"estimate_point": "4"}))).0, 400);
+    assert_eq!(s.api("DELETE", &eb, None).0, 204);
+    assert_eq!(s.api("GET", &format!("{ib}{a}/"), None).1["estimate_point"], Value::Null, "trocar o sistema limpa valores");
+}
+
+#[test]
+fn project_update_archive_delete_and_workspace_endpoints() {
+    let s = start("proj");
+    let pid = project(&s, "PRJ");
+    let pb = format!("/projects/{pid}/");
+    let (st, up) = s.api("PATCH", &pb, Some(json!({"name": "Novo nome", "description": "d"})));
+    assert_eq!((st, up["name"].clone()), (200, json!("Novo nome")));
+    assert_eq!(up["identifier"], "PRJ", "identificador é imutável");
+
+    // arquivar tira da lista padrão; desarquivar volta
+    let total = || s.api("GET", "/projects/", None).1["total_count"].as_u64().unwrap();
+    let antes = total();
+    assert_eq!(s.api("POST", &format!("{pb}archive/"), None).0, 200);
+    assert_eq!(total(), antes - 1);
+    assert_eq!(s.api("DELETE", &format!("{pb}archive/"), None).0, 204);
+    assert_eq!(total(), antes);
+
+    // apagar o projeto leva os itens junto
+    item(&s, &pid, "Some");
+    assert_eq!(s.api("DELETE", &pb, None).0, 204);
+    assert_eq!(s.api("GET", &pb, None).0, 404);
+    assert_eq!(s.api("GET", "/work-items/PRJ-1/", None).0, 404);
+
+    // workspace, membros, usuário atual, projects-lite
+    let (st, w) = s.api("GET", "/", None);
+    assert_eq!(st, 200);
+    assert!(w["slug"].is_string());
+    assert_eq!(s.api("GET", "/members/", None).1["total_count"], 1);
+    assert_eq!(s.api("GET", "/members-lite/", None).0, 200);
+    assert_eq!(s.api("GET", "/projects-lite/", None).0, 200);
+    let (_, me) = s.call("GET", "/api/v1/users/me/", Some(&s.key), None);
+    assert!(me["email"].is_string());
+    // slug qualquer é aceito; /api/ sem v1 também
+    assert_eq!(s.call("GET", "/api/v1/workspaces/qualquer/projects/", Some(&s.key), None).0, 200);
+    assert_eq!(s.call("GET", "/api/workspaces/local/projects/", Some(&s.key), None).0, 200);
+    // método não permitido
+    assert_eq!(s.api("DELETE", "/projects/", None).0, 405);
+}
+
+#[test]
+fn cors_preflight_and_csv_export() {
+    let s = start("cors");
+    let res = ureq::request("OPTIONS", &format!("{}/api/v1/projects/", s.base)).call().unwrap();
+    assert_eq!(res.status(), 204);
+    assert_eq!(res.header("Access-Control-Allow-Origin"), Some("*"));
+    assert!(res.header("Access-Control-Allow-Headers").unwrap().contains("X-API-Key"));
+
+    let pid = project(&s, "EXP");
+    s.api("POST", &format!("/projects/{pid}/work-items/"), Some(json!({"name": "Linha, com \"aspas\""})));
+    let res = ureq::get(&format!("{}/api/v1/workspaces/local/export/?format=csv", s.base)).call().unwrap();
+    assert!(res.header("Content-Type").unwrap().starts_with("text/csv"));
+    let csv = res.into_string().unwrap();
+    assert!(csv.contains("\"Linha, com \"\"aspas\"\"\""), "{csv}");
+}

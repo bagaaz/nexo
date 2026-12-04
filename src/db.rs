@@ -1424,6 +1424,17 @@ impl Db {
         rows.collect()
     }
 
+    /// Nome de etiqueta já usado no projeto (sem diferenciar maiúsculas), ignorando `except_id`.
+    fn label_name_taken(&self, project_id: &str, name: &str, except_id: &str) -> bool {
+        self.conn
+            .query_row(
+                "SELECT 1 FROM labels WHERE project_id = ?1 AND deleted_at IS NULL AND id != ?3 AND lower(name) = lower(?2)",
+                params![project_id, name, except_id],
+                |_| Ok(()),
+            )
+            .is_ok()
+    }
+
     pub fn create_label(
         &self,
         project_id: &str,
@@ -1435,6 +1446,9 @@ impl Db {
         let name = name.trim();
         if name.is_empty() {
             return Err("Nome da etiqueta é obrigatório.".into());
+        }
+        if self.label_name_taken(project_id, name, "") {
+            return Err(format!("Já existe uma etiqueta chamada '{name}' neste projeto."));
         }
         let color = if color.trim().is_empty() { "#009FF5" } else { color.trim() };
         let id = Uuid::new_v4().to_string();
@@ -1487,6 +1501,9 @@ impl Db {
         let n = name.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&cur.name);
         let c = color.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&cur.color);
         let d = description.unwrap_or(&cur.description);
+        if self.label_name_taken(&cur.project_id, n, &cur.id) {
+            return Err(format!("Já existe uma etiqueta chamada '{n}' neste projeto."));
+        }
         self.conn
             .execute(
                 "UPDATE labels SET name = ?1, color = ?2, description = ?3 WHERE id = ?4",
@@ -1909,6 +1926,15 @@ impl Db {
             Some(v) => v.filter(|s| !s.trim().is_empty() && s != issue_id),
             None => cur.parent.clone(),
         };
+        // sobe pela cadeia de pais: se passar por este item, viraria um loop (limite evita laço em dados já ruins)
+        let mut up = new_parent.clone();
+        for _ in 0..1000 {
+            let Some(pid) = up else { break };
+            if pid == issue_id {
+                return Err("Um item não pode ser sub-item de um dos seus próprios sub-itens.".into());
+            }
+            up = self.get_issue(&pid).ok().and_then(|i| i.parent);
+        }
         let new_sort = input.sort_order.unwrap_or(cur.sort_order);
 
         let completed_at = if new_state_obj.id != cur.state {
