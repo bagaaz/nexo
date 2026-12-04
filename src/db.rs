@@ -3144,155 +3144,215 @@ fn build_fts_prefix_query(raw: &str) -> String {
         .join(" AND ")
 }
 
-// shortcut: suporta os predicados/comparações PQL mais comuns conjuntivos (AND); gramática OR aninhada pode ser expandida na Fase 2
+/// PQL: AND/OR (AND precede OR) e parênteses de agrupamento. Cada condição vira um pedaço de SQL com parâmetros.
 fn append_pql_clauses(pql: &str, sql: &mut String, binds: &mut Vec<String>) -> Result<(), String> {
     let trimmed = pql.trim();
     if trimmed.is_empty() {
         return Ok(());
     }
     let today = Utc::now().format("%Y-%m-%d").to_string();
-    // Divide por AND preservando simplicidade e clareza
-    let parts = split_case_insensitive_and(trimmed);
-    if parts == ["OR"] {
-        return Err("OR ainda não é suportado no PQL; use apenas AND (ou IN para vários valores do mesmo campo).".into());
+    let expr = pql_expr(trimmed, binds, &today, 0)?;
+    sql.push_str(" AND ");
+    sql.push_str(&expr);
+    Ok(())
+}
+
+fn pql_expr(s: &str, binds: &mut Vec<String>, today: &str, depth: usize) -> Result<String, String> {
+    if depth > 32 {
+        return Err("Parênteses aninhados demais no PQL.".into());
     }
-    for part in parts {
-        let mut clause = part.trim();
-        while clause.starts_with('(') && clause.ends_with(')') && clause.len() >= 2 {
-            clause = clause[1..clause.len() - 1].trim();
+    let s = s.trim();
+    for (kw, glue) in [("OR", " OR "), ("AND", " AND ")] {
+        let parts = split_top(s, kw)?;
+        if parts.len() > 1 {
+            let mut out = Vec::with_capacity(parts.len());
+            for part in parts {
+                if part.trim().is_empty() {
+                    return Err(format!("Expressão PQL incompleta ao redor de {kw}: '{s}'"));
+                }
+                out.push(pql_expr(&part, binds, today, depth + 1)?);
+            }
+            return Ok(format!("({})", out.join(glue)));
         }
-        if clause.is_empty() {
-            continue;
+    }
+    if s.starts_with('(') && matching_paren(s, 0) == Some(s.len() - 1) {
+        return pql_expr(&s[1..s.len() - 1], binds, today, depth + 1);
+    }
+    if s.is_empty() {
+        return Err("Condição PQL vazia.".into());
+    }
+    pql_clause(s, binds, today)
+}
+
+/// Índice do `)` que fecha o `(` em `open`, ignorando aspas.
+fn matching_paren(s: &str, open: usize) -> Option<usize> {
+    let (mut depth, mut quote) = (0i32, None);
+    for (i, c) in s.char_indices().skip_while(|(i, _)| *i < open) {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '(') => depth += 1,
+            (None, ')') => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
         }
-        if clause.eq_ignore_ascii_case("isOverdue()") {
-            binds.push(today.clone());
+    }
+    None
+}
+
+/// Divide por `kw` (AND/OR, sem diferenciar maiúsculas) só fora de aspas e de parênteses.
+fn split_top(s: &str, kw: &str) -> Result<Vec<String>, String> {
+    let b = s.as_bytes();
+    let (mut parts, mut start, mut depth, mut quote) = (Vec::new(), 0usize, 0i32, None::<u8>);
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                b'"' | b'\'' => quote = Some(c),
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        return Err("Parêntese ')' sem abertura no PQL.".into());
+                    }
+                }
+                _ if depth == 0
+                    && c.is_ascii_whitespace()
+                    && s.get(i + 1..i + 1 + kw.len()).is_some_and(|w| w.eq_ignore_ascii_case(kw))
+                    && b.get(i + 1 + kw.len()).map_or(true, |n| n.is_ascii_whitespace() || *n == b'(') =>
+                {
+                    parts.push(s[start..i].to_string());
+                    start = i + 1 + kw.len();
+                    i = start;
+                    continue;
+                }
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    if quote.is_some() {
+        return Err("Aspas sem fechamento no PQL.".into());
+    }
+    if depth != 0 {
+        return Err("Parêntese '(' sem fechamento no PQL.".into());
+    }
+    parts.push(s[start..].to_string());
+    Ok(parts)
+}
+
+/// Uma condição simples (sem AND/OR) vira um pedaço de SQL.
+fn pql_clause(clause: &str, binds: &mut Vec<String>, today: &str) -> Result<String, String> {
+    let mut out = String::new();
+    let sql = &mut out;
+    if clause.eq_ignore_ascii_case("isOverdue()") {
+        binds.push(today.to_string());
+        sql.push_str(&format!(
+            "s.state_group IN ('backlog','unstarted','started') AND i.target_date IS NOT NULL AND i.target_date < ?{}",
+            binds.len()
+        ));
+    } else if clause.eq_ignore_ascii_case("hasNoLabel()") {
+        sql.push_str("NOT EXISTS (SELECT 1 FROM issue_labels il WHERE il.issue_id = i.id)");
+    } else if clause.eq_ignore_ascii_case("isTopLevel()") {
+        sql.push_str("i.parent_id IS NULL");
+    } else if clause.eq_ignore_ascii_case("isSubWorkItem()") {
+        sql.push_str("i.parent_id IS NOT NULL");
+    } else if clause.eq_ignore_ascii_case("stateGroup IN openStates()") {
+        sql.push_str("s.state_group IN ('backlog','unstarted','started')");
+    } else if clause.eq_ignore_ascii_case("stateGroup IN closedStates()") {
+        sql.push_str("s.state_group IN ('completed','cancelled')");
+    } else if clause.eq_ignore_ascii_case("stateGroup IN activeStates()") {
+        sql.push_str("s.state_group IN ('unstarted','started')");
+    } else if let Some((lhs, rhs)) = split_in_clause(clause) {
+        let col = map_pql_col(lhs)?;
+        let vals: Vec<String> = rhs
+            .trim_start_matches('(')
+            .trim_end_matches(')')
+            .split(',')
+            .map(|v| resolve_pql_val(v, today))
+            .filter(|v| !v.is_empty())
+            .collect();
+        if vals.is_empty() {
+            return Err(format!("Lista vazia em IN: '{clause}'"));
+        }
+        let mut placeholders = Vec::with_capacity(vals.len());
+        for v in vals {
+            binds.push(v);
+            placeholders.push(format!("?{}", binds.len()));
+        }
+        sql.push_str(&format!("{col} IN ({})", placeholders.join(",")));
+    } else if let Some((lhs, rhs)) = clause.split_once('~') {
+        let field = lhs.trim();
+        let val = unquote(rhs.trim());
+        let like = format!("%{val}%");
+        binds.push(like);
+        match field {
+            "title" => sql.push_str(&format!("i.name LIKE ?{}", binds.len())),
+            "text" => sql.push_str(&format!(
+                "(i.name LIKE ?{0} OR i.description_stripped LIKE ?{0})",
+                binds.len()
+            )),
+            "id" => sql.push_str(&format!(
+                "(p.identifier || '-' || CAST(i.sequence_id AS TEXT)) LIKE ?{}",
+                binds.len()
+            )),
+            _ => return Err(format!("Campo PQL desconhecido para '~': {field}")),
+        }
+    } else if let Some((lhs, rhs)) = clause.split_once("!=") {
+        let col = map_pql_col(lhs.trim())?;
+        binds.push(resolve_pql_val(rhs.trim(), today));
+        sql.push_str(&format!("{col} != ?{}", binds.len()));
+    } else if let Some((lhs, rhs)) = clause.split_once(">=") {
+        let col = map_pql_col(lhs.trim())?;
+        binds.push(resolve_pql_val(rhs.trim(), today));
+        sql.push_str(&format!("{col} >= ?{}", binds.len()));
+    } else if let Some((lhs, rhs)) = clause.split_once("<=") {
+        let col = map_pql_col(lhs.trim())?;
+        binds.push(resolve_pql_val(rhs.trim(), today));
+        sql.push_str(&format!("{col} <= ?{}", binds.len()));
+    } else if let Some((lhs, rhs)) = clause.split_once('=') {
+        let field = lhs.trim();
+        let val = resolve_pql_val(rhs.trim(), today);
+        if field == "label" {
+            binds.push(val);
             sql.push_str(&format!(
-                " AND s.state_group IN ('backlog','unstarted','started') AND i.target_date IS NOT NULL AND i.target_date < ?{}",
+                "EXISTS (SELECT 1 FROM issue_labels il WHERE il.issue_id = i.id AND il.label_id = ?{})",
                 binds.len()
             ));
-        } else if clause.eq_ignore_ascii_case("hasNoLabel()") {
-            sql.push_str(" AND NOT EXISTS (SELECT 1 FROM issue_labels il WHERE il.issue_id = i.id)");
-        } else if clause.eq_ignore_ascii_case("isTopLevel()") {
-            sql.push_str(" AND i.parent_id IS NULL");
-        } else if clause.eq_ignore_ascii_case("isSubWorkItem()") {
-            sql.push_str(" AND i.parent_id IS NOT NULL");
-        } else if clause.eq_ignore_ascii_case("stateGroup IN openStates()") {
-            sql.push_str(" AND s.state_group IN ('backlog','unstarted','started')");
-        } else if clause.eq_ignore_ascii_case("stateGroup IN closedStates()") {
-            sql.push_str(" AND s.state_group IN ('completed','cancelled')");
-        } else if clause.eq_ignore_ascii_case("stateGroup IN activeStates()") {
-            sql.push_str(" AND s.state_group IN ('unstarted','started')");
-        } else if let Some((lhs, rhs)) = split_in_clause(clause) {
-            let col = map_pql_col(lhs)?;
-            let vals: Vec<String> = rhs
-                .trim_start_matches('(')
-                .trim_end_matches(')')
-                .split(',')
-                .map(|v| resolve_pql_val(v, &today))
-                .filter(|v| !v.is_empty())
-                .collect();
-            if vals.is_empty() {
-                return Err(format!("Lista vazia em IN: '{clause}'"));
-            }
-            let mut placeholders = Vec::with_capacity(vals.len());
-            for v in vals {
-                binds.push(v);
-                placeholders.push(format!("?{}", binds.len()));
-            }
-            sql.push_str(&format!(" AND {col} IN ({})", placeholders.join(",")));
-        } else if let Some((lhs, rhs)) = clause.split_once('~') {
-            let field = lhs.trim();
-            let val = unquote(rhs.trim());
-            let like = format!("%{val}%");
-            binds.push(like);
-            match field {
-                "title" => sql.push_str(&format!(" AND i.name LIKE ?{}", binds.len())),
-                "text" => sql.push_str(&format!(
-                    " AND (i.name LIKE ?{0} OR i.description_stripped LIKE ?{0})",
-                    binds.len()
-                )),
-                "id" => sql.push_str(&format!(
-                    " AND (p.identifier || '-' || CAST(i.sequence_id AS TEXT)) LIKE ?{}",
-                    binds.len()
-                )),
-                _ => return Err(format!("Campo PQL desconhecido para '~': {field}")),
-            }
-        } else if let Some((lhs, rhs)) = clause.split_once("!=") {
-            let col = map_pql_col(lhs.trim())?;
-            binds.push(resolve_pql_val(rhs.trim(), &today));
-            sql.push_str(&format!(" AND {col} != ?{}", binds.len()));
-        } else if let Some((lhs, rhs)) = clause.split_once(">=") {
-            let col = map_pql_col(lhs.trim())?;
-            binds.push(resolve_pql_val(rhs.trim(), &today));
-            sql.push_str(&format!(" AND {col} >= ?{}", binds.len()));
-        } else if let Some((lhs, rhs)) = clause.split_once("<=") {
-            let col = map_pql_col(lhs.trim())?;
-            binds.push(resolve_pql_val(rhs.trim(), &today));
-            sql.push_str(&format!(" AND {col} <= ?{}", binds.len()));
-        } else if let Some((lhs, rhs)) = clause.split_once('=') {
-            let field = lhs.trim();
-            let val = resolve_pql_val(rhs.trim(), &today);
-            if field == "label" {
-                binds.push(val);
-                sql.push_str(&format!(
-                    " AND EXISTS (SELECT 1 FROM issue_labels il WHERE il.issue_id = i.id AND il.label_id = ?{})",
-                    binds.len()
-                ));
-            } else {
-                let col = map_pql_col(field)?;
-                binds.push(val);
-                sql.push_str(&format!(" AND {col} = ?{}", binds.len()));
-            }
-        } else if let Some((lhs, rhs)) = clause.split_once('<') {
-            let col = map_pql_col(lhs.trim())?;
-            binds.push(resolve_pql_val(rhs.trim(), &today));
-            sql.push_str(&format!(" AND {col} < ?{}", binds.len()));
-        } else if let Some((lhs, rhs)) = clause.split_once('>') {
-            let col = map_pql_col(lhs.trim())?;
-            binds.push(resolve_pql_val(rhs.trim(), &today));
-            sql.push_str(&format!(" AND {col} > ?{}", binds.len()));
         } else {
-            return Err(format!("Expressão PQL inválida: '{clause}'. Chame get_pql_reference para sintaxe suportada."));
+            let col = map_pql_col(field)?;
+            binds.push(val);
+            sql.push_str(&format!("{col} = ?{}", binds.len()));
         }
+    } else if let Some((lhs, rhs)) = clause.split_once('<') {
+        let col = map_pql_col(lhs.trim())?;
+        binds.push(resolve_pql_val(rhs.trim(), today));
+        sql.push_str(&format!("{col} < ?{}", binds.len()));
+    } else if let Some((lhs, rhs)) = clause.split_once('>') {
+        let col = map_pql_col(lhs.trim())?;
+        binds.push(resolve_pql_val(rhs.trim(), today));
+        sql.push_str(&format!("{col} > ?{}", binds.len()));
+    } else {
+        return Err(format!("Expressão PQL inválida: '{clause}'. Chame get_pql_reference para sintaxe suportada."));
     }
-    Ok(())
+    Ok(format!("({out})"))
 }
 
 fn split_in_clause(clause: &str) -> Option<(&str, &str)> {
     let upper = clause.to_ascii_uppercase();
     let pos = upper.find(" IN ")?;
     Some((clause[..pos].trim(), clause[pos + 4..].trim()))
-}
-
-fn split_case_insensitive_and(s: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    let mut cur = String::new();
-    let tokens: Vec<&str> = s.split_whitespace().collect();
-    let mut idx = 0;
-    let mut in_quote = false;
-    while idx < tokens.len() {
-        let is_and = !in_quote && tokens[idx].eq_ignore_ascii_case("AND");
-        if !is_and && tokens[idx].matches('"').count() % 2 == 1 {
-            in_quote = !in_quote;
-        }
-        if !in_quote && tokens[idx].eq_ignore_ascii_case("OR") {
-            return vec!["OR".into()]; // sinaliza OR fora de aspas; append_pql_clauses devolve erro claro
-        }
-        if is_and {
-            parts.push(cur.trim().to_string());
-            cur.clear();
-        } else {
-            if !cur.is_empty() {
-                cur.push(' ');
-            }
-            cur.push_str(tokens[idx]);
-        }
-        idx += 1;
-    }
-    if !cur.trim().is_empty() {
-        parts.push(cur.trim().to_string());
-    }
-    parts
 }
 
 fn map_pql_col(field: &str) -> Result<&'static str, String> {
@@ -3755,10 +3815,42 @@ mod tests {
     }
 
     #[test]
-    fn pql_or_is_rejected_not_silently_wrong() {
-        // OR não é suportado: tem que dar erro, nunca devolver resultado errado
+    fn pql_or_precedence_and_grouping() {
         let (db, pid) = pql_fixture();
-        let r = pql_keys(&db, &pid, "priority = urgent OR priority = low");
-        assert!(r.is_err(), "OR devolveu {r:?}");
+        let q = |s: &str| pql_keys(&db, &pid, s).unwrap();
+        // fixture: 1 urgent atrasado c/ etiqueta · 2 low concluído · 3 high · 4 sub-item de 3
+        assert_eq!(q("priority = urgent OR priority = low"), ["PQL-1", "PQL-2"]);
+        assert_eq!(q("priority = urgent or priority = high or priority = low"), ["PQL-1", "PQL-2", "PQL-3"]);
+        // AND precede OR: urgent OU (high E sem etiqueta)
+        assert_eq!(q("priority = urgent OR priority = high AND hasNoLabel()"), ["PQL-1", "PQL-3"]);
+        // com parênteses o resultado muda: (urgent OU high) E sem etiqueta
+        assert_eq!(q("(priority = urgent OR priority = high) AND hasNoLabel()"), ["PQL-3"]);
+        assert_eq!(q("isOverdue() OR stateGroup IN closedStates()"), ["PQL-1", "PQL-2"]);
+        // aninhado e com predicado negativo
+        assert_eq!(q("((priority = low) OR (isSubWorkItem() AND priority != high)) AND stateGroup IN openStates()"), ["PQL-4"]);
+        // OR e AND dentro de aspas ou IN fazem parte do valor
+        assert_eq!(q("title ~ \"login OR docs\""), Vec::<String>::new());
+        assert_eq!(q("title ~ \"Corrigir login\" OR title ~ \"Escrever docs\""), ["PQL-1", "PQL-2"]);
+        assert_eq!(q("priority IN (urgent, low) OR id = PQL-3"), ["PQL-1", "PQL-2", "PQL-3"]);
+        // um OR no meio de um valor sem aspas não é operador ("ORDEM" não é OR)
+        assert_eq!(q("title ~ ORDEM"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn pql_malformed_boolean_expressions_fail() {
+        let (db, pid) = pql_fixture();
+        for bad in [
+            "priority = urgent OR",
+            "OR priority = urgent",
+            "priority = urgent AND OR priority = low",
+            "(priority = urgent",
+            "priority = urgent)",
+            "((priority = urgent) OR priority = low",
+            "priority = \"urgent",
+            "()",
+            "priority = urgent OR (foo = 1)",
+        ] {
+            assert!(pql_keys(&db, &pid, bad).is_err(), "deveria falhar: {bad}");
+        }
     }
 }
