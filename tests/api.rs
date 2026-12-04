@@ -123,3 +123,120 @@ fn mcp_over_http() {
     let (_, bad) = rpc(json!({"jsonrpc":"2.0","id":3,"method":"nao/existe"}));
     assert_eq!(bad["error"]["code"], -32601);
 }
+
+fn project(s: &Srv, ident: &str) -> String {
+    let (st, p) = s.api("POST", "/projects/", Some(json!({"name": ident, "identifier": ident})));
+    assert_eq!(st, 201, "{p}");
+    p["id"].as_str().unwrap().into()
+}
+
+fn item(s: &Srv, pid: &str, name: &str) -> String {
+    let (st, i) = s.api("POST", &format!("/projects/{pid}/work-items/"), Some(json!({"name": name})));
+    assert_eq!(st, 201, "{i}");
+    i["id"].as_str().unwrap().into()
+}
+
+#[test]
+fn cycles_lifecycle_rules_and_transfer() {
+    let s = start("cycles");
+    let pid = project(&s, "CIC");
+    let base = format!("/projects/{pid}/cycles/");
+    let (a, b) = (item(&s, &pid, "A"), item(&s, &pid, "B"));
+
+    let (st, past) = s.api("POST", &base, Some(json!({"name": "S1", "start_date": "2020-01-01", "end_date": "2020-01-14"})));
+    assert_eq!((st, past["status"].clone()), (201, json!("completed")));
+    let (_, next) = s.api("POST", &base, Some(json!({"name": "S2", "start_date": "2999-01-01", "end_date": "2999-01-14"})));
+    assert_eq!(next["status"], "upcoming");
+    let (past_id, next_id) = (past["id"].as_str().unwrap(), next["id"].as_str().unwrap());
+
+    // validações: nome vazio, sobreposição, data inicial sem final
+    assert_eq!(s.api("POST", &base, Some(json!({"name": ""}))).0, 400);
+    assert_eq!(s.api("POST", &base, Some(json!({"name": "X", "start_date": "2020-01-10", "end_date": "2020-01-20"}))).0, 400);
+    assert_eq!(s.api("POST", &base, Some(json!({"name": "X", "start_date": "2020-02-10"}))).0, 400);
+
+    // listagem com filtro por visão
+    assert_eq!(s.api("GET", &base, None).1["total_count"], 2);
+    assert_eq!(s.api("GET", &format!("{base}?cycle_view=upcoming"), None).1["total_count"], 1);
+
+    // ciclo encerrado não recebe itens; o futuro recebe e o item só fica em um ciclo
+    assert_eq!(s.api("POST", &format!("{base}{past_id}/cycle-issues/"), Some(json!({"issues": [a]}))).0, 400);
+    assert_eq!(s.api("POST", &format!("{base}{next_id}/cycle-issues/"), Some(json!({"issues": [a, b]}))).0, 201);
+    let (_, ci) = s.api("GET", &format!("{base}{next_id}/cycle-issues/"), None);
+    assert_eq!(ci["total_count"], 2);
+    assert_eq!(s.api("GET", &format!("{base}{next_id}/"), None).1["total_issues"], 2);
+
+    // remover item do ciclo
+    assert_eq!(s.api("DELETE", &format!("{base}{next_id}/cycle-issues/{b}/"), None).0, 204);
+    assert_eq!(s.api("GET", &format!("{base}{next_id}/cycle-issues/"), None).1["total_count"], 1);
+
+    // transferir: destino igual, origem ainda aberta e destino encerrado são recusados
+    let tr = |from: &str, to: &str| s.api("POST", &format!("{base}{from}/transfer-issues/"), Some(json!({"new_cycle_id": to})));
+    assert_eq!(tr(past_id, past_id).0, 400);
+    assert_eq!(tr(next_id, past_id).0, 400);
+    assert_eq!(tr(past_id, "nao-existe").0, 400);
+
+    // burndown de ciclo encerrado: um ponto por dia
+    let (st, bd) = s.api("GET", &format!("{base}{past_id}/progress/"), None);
+    assert_eq!((st, bd.as_array().map(Vec::len)), (200, Some(14)));
+
+    // editar, arquivar, desarquivar e apagar
+    let (st, up) = s.api("PATCH", &format!("{base}{next_id}/"), Some(json!({"name": "S2 renomeado"})));
+    assert_eq!((st, up["name"].clone()), (200, json!("S2 renomeado")));
+    // só ciclo encerrado arquiva
+    assert_eq!(s.api("POST", &format!("{base}{next_id}/archive/"), None).0, 400);
+    assert_eq!(s.api("POST", &format!("{base}{past_id}/archive/"), None).0, 200);
+    assert_eq!(s.api("GET", &base, None).1["total_count"], 1, "arquivado some da lista");
+    assert_eq!(s.api("DELETE", &format!("{base}{past_id}/archive/"), None).0, 204);
+    assert_eq!(s.api("GET", &base, None).1["total_count"], 2);
+    // sem pendências, a transferência move 0 itens
+    let (st, r) = tr(past_id, next_id);
+    assert_eq!((st, r["transferred"].clone()), (200, json!(0)));
+    assert_eq!(s.api("DELETE", &format!("{base}{next_id}/"), None).0, 204);
+    assert_eq!(s.api("GET", &format!("{base}{next_id}/"), None).0, 404);
+    // o item sobrevive ao ciclo apagado
+    assert_eq!(s.api("GET", "/work-items/CIC-1/", None).0, 200);
+}
+
+#[test]
+fn modules_lifecycle_and_membership() {
+    let s = start("modules");
+    let pid = project(&s, "MOD");
+    let base = format!("/projects/{pid}/modules/");
+    let (a, b) = (item(&s, &pid, "A"), item(&s, &pid, "B"));
+
+    let (st, m1) = s.api("POST", &base, Some(json!({"name": "Login"})));
+    assert_eq!(st, 201, "{m1}");
+    let (_, m2) = s.api("POST", &base, Some(json!({"name": "Busca", "status": "in-progress"})));
+    let (m1_id, m2_id) = (m1["id"].as_str().unwrap(), m2["id"].as_str().unwrap());
+    assert_eq!(m2["status"], "in-progress");
+    // nome vazio e status inválido
+    assert_eq!(s.api("POST", &base, Some(json!({"name": ""}))).0, 400);
+    assert_eq!(s.api("POST", &base, Some(json!({"name": "X", "status": "feito"}))).0, 400);
+
+    // N:N: o mesmo item entra em dois módulos; adicionar de novo não duplica
+    assert_eq!(s.api("POST", &format!("{base}{m1_id}/module-issues/"), Some(json!({"issues": [a, b]}))).0, 201);
+    assert_eq!(s.api("POST", &format!("{base}{m2_id}/module-issues/"), Some(json!({"issues": [a]}))).0, 201);
+    assert_eq!(s.api("POST", &format!("{base}{m1_id}/module-issues/"), Some(json!({"issues": [a]}))).0, 201);
+    assert_eq!(s.api("GET", &format!("{base}{m1_id}/module-issues/"), None).1["total_count"], 2);
+    assert_eq!(s.api("GET", &format!("{base}{m1_id}/"), None).1["total_issues"], 2);
+    let (_, issue) = s.api("GET", "/work-items/MOD-1/", None);
+    assert_eq!(issue["module_ids"].as_array().unwrap().len(), 2);
+
+    // remover do módulo não apaga o item
+    assert_eq!(s.api("DELETE", &format!("{base}{m1_id}/module-issues/{a}/"), None).0, 204);
+    assert_eq!(s.api("GET", &format!("{base}{m1_id}/module-issues/"), None).1["total_count"], 1);
+    assert_eq!(s.api("GET", "/work-items/MOD-1/", None).0, 200);
+
+    // editar (status válido e inválido), arquivar e apagar
+    let (st, up) = s.api("PATCH", &format!("{base}{m1_id}/"), Some(json!({"status": "completed"})));
+    assert_eq!((st, up["status"].clone()), (200, json!("completed")));
+    assert_eq!(s.api("PATCH", &format!("{base}{m1_id}/"), Some(json!({"status": "xyz"}))).0, 400);
+    assert_eq!(s.api("POST", &format!("{base}{m1_id}/archive/"), None).0, 200);
+    assert_eq!(s.api("GET", &base, None).1["total_count"], 1);
+    assert_eq!(s.api("DELETE", &format!("{base}{m1_id}/archive/"), None).0, 204);
+    assert_eq!(s.api("DELETE", &format!("{base}{m1_id}/"), None).0, 204);
+    assert_eq!(s.api("GET", &format!("{base}{m1_id}/"), None).0, 404);
+    assert_eq!(s.api("GET", "/work-items/MOD-2/", None).0, 200, "apagar módulo não apaga itens");
+    // item inexistente
+    assert_eq!(s.api("POST", &format!("{base}{m2_id}/module-issues/"), Some(json!({"issues": ["nao-existe"]}))).0, 400);
+}
