@@ -798,89 +798,9 @@ fn finish(app: &AppWindow, c: &Rc<RefCell<UiController>>, res: Result<String, St
     c.borrow_mut().refresh_all(app);
 }
 
-/// Abre só para leitura (sem migrar nem alterar o arquivo) e confere que é um banco do Nexo.
-fn backup_is_valid(path: &str) -> bool {
-    rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .and_then(|c| c.query_row("SELECT COUNT(*) FROM projects", [], |r| r.get::<_, i64>(0)))
-        .is_ok()
-}
-
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
-
-    // Modo CLI MCP stdio direto (ex.: `nexo mcp`)
-    if args.get(1).map(String::as_str) == Some("mcp") {
-        let db = Db::open_default().expect("Falha ao abrir banco SQLite");
-        let _ = db.backup_daily();
-        run_stdio(&db).expect("Erro no loop MCP stdio");
-        nexo::webhook::flush(std::time::Duration::from_secs(15));
-        return;
-    }
-
-    // `nexo --restore <backup.db>`: com o app FECHADO, troca o banco atual pelo backup (o antigo vira .antes-restore).
-    if let Some(i) = args.iter().position(|a| a == "--restore") {
-        let src = args.get(i + 1).expect("uso: nexo --restore <arquivo.db>");
-        let dst = nexo::db::default_db_path();
-        // valida o backup ANTES de mexer no banco atual: um caminho errado não pode deixar o app sem dados
-        if !backup_is_valid(src) {
-            eprintln!("Backup inválido ou não encontrado: {src}. Nada foi alterado.");
-            std::process::exit(1);
-        }
-        if dst.exists() {
-            std::fs::rename(&dst, dst.with_extension("db.antes-restore")).expect("não foi possível guardar o banco atual");
-        }
-        for ext in ["db-wal", "db-shm"] {
-            let _ = std::fs::remove_file(dst.with_extension(ext));
-        }
-        std::fs::copy(src, &dst).expect("falha ao copiar o backup");
-        println!("Banco restaurado de {src}. O anterior foi guardado em {}", dst.with_extension("db.antes-restore").display());
-        return;
-    }
-
-    let db = Db::open_default().expect("Falha ao inicializar banco Nexo");
-    if let Err(e) = db.backup_daily() {
-        eprintln!("Backup diário falhou: {e}");
-    }
-    let settings = db.get_settings();
-    let desired_port: u16 = nexo::db::env_var("PORT")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(settings.http_port);
-
-    // Modo servidor headless (útil para testes de integração e automação)
-    if args.iter().any(|a| a == "--headless") {
-        let port = spawn_http_server(db.path.clone(), desired_port, Arc::new(|| {}))
-            .expect("Falha ao iniciar servidor HTTP");
-        println!("Nexo headless ativo em http://127.0.0.1:{port} (API /api/v1 & MCP /mcp)");
-        loop {
-            std::thread::park();
-        }
-    }
-
-    let ui = AppWindow::new().expect("Falha ao criar janela nativa Slint");
-    let weak_for_http = ui.as_weak();
-    let actual_port = spawn_http_server(
-        db.path.clone(),
-        desired_port,
-        Arc::new(move || {
-            let w = weak_for_http.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(app) = w.upgrade() {
-                    app.invoke_check_external_updates();
-                }
-            });
-        }),
-    )
-    .unwrap_or(desired_port);
-
-    let ctrl = Rc::new(RefCell::new(UiController {
-        db,
-        collapsed_states: HashSet::new(),
-        last_data_version: 0,
-        last_win_size: (0, 0),
-        actual_port,
-        cal_offset: 0,
-    }));
-
+/// Liga todos os callbacks da janela ao controlador. Fica fora de `main` para os testes poderem
+/// montar a janela (com o backend de teste do Slint) e disparar os mesmos callbacks que o usuário dispara.
+fn wire_callbacks(ui: &AppWindow, ctrl: &Rc<RefCell<UiController>>) {
     // Máscaras automáticas em tempo real (DD/MM/AAAA, SIGLA e #HEX)
     InputMasks::get(&ui).on_apply(|kind, val| match kind.as_str() {
         "date" => mask_date_br(val.as_str()).into(),
@@ -890,9 +810,6 @@ fn main() {
     });
     ui.on_suggest_project_sigla(|name| suggest_project_ident(name.as_str()).into());
     ui.on_scale_path(|cmds, w, h| scale_path(cmds.as_str(), w, h).into());
-
-    ctrl.borrow_mut().restore_saved_ui_state(&ui);
-    ctrl.borrow_mut().refresh_all(&ui);
 
     // Ciclos, módulos, estimativas e relações
     {
@@ -1354,12 +1271,13 @@ fn main() {
                     return;
                 }
                 let pid = app.get_current_project_id().to_string();
-                match c.borrow().db.create_issue(CreateIssueInput {
+                let outcome = c.borrow().db.create_issue(CreateIssueInput {
                     project_id: pid,
                     name: title.trim().to_string(),
                     state: if state_id.is_empty() { None } else { Some(state_id.to_string()) },
                     ..Default::default()
-                }) {
+                });
+                match outcome {
                     Ok(iss) => {
                         app.set_quick_add_title("".into());
                         notify(&app, format!("Item {} criado!", iss.key), false);
@@ -1653,12 +1571,13 @@ fn main() {
                 }
                 let pid = app.get_current_project_id().to_string();
                 let parent_id = app.get_peek_id().to_string();
-                match c.borrow().db.create_issue(CreateIssueInput {
+                let outcome = c.borrow().db.create_issue(CreateIssueInput {
                     project_id: pid,
                     name: title.trim().to_string(),
                     parent: Some(parent_id),
                     ..Default::default()
-                }) {
+                });
+                match outcome {
                     Ok(sub) => {
                         app.set_new_subissue_title("".into());
                         notify(&app, format!("Sub-item {} adicionado!", sub.key), false);
@@ -1679,7 +1598,8 @@ fn main() {
                     return;
                 }
                 let iid = app.get_peek_id().to_string();
-                match c.borrow().db.create_comment(&iid, txt.trim()) {
+                let outcome = c.borrow().db.create_comment(&iid, txt.trim());
+                match outcome {
                     Ok(_) => {
                         app.set_new_comment_text("".into());
                         notify(&app, "Comentário adicionado!", false);
@@ -1721,7 +1641,8 @@ fn main() {
                     title.trim().to_string()
                 };
                 let iid = app.get_peek_id().to_string();
-                match c.borrow().db.create_link(&iid, &final_title, &final_url) {
+                let outcome = c.borrow().db.create_link(&iid, &final_title, &final_url);
+                match outcome {
                     Ok(_) => {
                         app.set_new_link_title("".into());
                         app.set_new_link_url("".into());
@@ -1832,11 +1753,11 @@ fn main() {
                     }
                 };
                 let pid = app.get_current_project_id().to_string();
-                match c
+                let outcome = c
                     .borrow()
                     .db
-                    .create_state(&pid, name.trim(), &hex, group.as_str(), false)
-                {
+                    .create_state(&pid, name.trim(), &hex, group.as_str(), false);
+                match outcome {
                     Ok(st) => {
                         app.set_new_state_name("".into());
                         notify(&app, format!("Estado '{}' criado!", st.name), false);
@@ -1852,7 +1773,8 @@ fn main() {
         let w = ui.as_weak();
         ui.on_delete_project_state(move |sid| {
             if let Some(app) = w.upgrade() {
-                match c.borrow().db.delete_state(sid.as_str()) {
+                let outcome = c.borrow().db.delete_state(sid.as_str());
+                match outcome {
                     Ok(_) => {
                         notify(&app, "Estado removido.", false);
                         c.borrow_mut().refresh_all(&app);
@@ -1879,11 +1801,11 @@ fn main() {
                     }
                 };
                 let pid = app.get_current_project_id().to_string();
-                match c
+                let outcome = c
                     .borrow()
                     .db
-                    .create_label(&pid, name.trim(), &hex, "", None)
-                {
+                    .create_label(&pid, name.trim(), &hex, "", None);
+                match outcome {
                     Ok(lb) => {
                         app.set_new_label_name("".into());
                         notify(&app, format!("Etiqueta '{}' criada!", lb.name), false);
@@ -1912,7 +1834,8 @@ fn main() {
         let w = ui.as_weak();
         ui.on_select_page(move |pgid| {
             if let Some(app) = w.upgrade() {
-                if let Ok(pg) = c.borrow().db.get_page(pgid.as_str()) {
+                let outcome = c.borrow().db.get_page(pgid.as_str());
+                if let Ok(pg) = outcome {
                     app.set_current_page_id(pg.id.clone().into());
                     app.set_current_page_title(pg.name.into());
                     app.set_current_page_body(pg.description_html.into());
@@ -1930,12 +1853,13 @@ fn main() {
         ui.on_create_new_page(move || {
             if let Some(app) = w.upgrade() {
                 let pid = app.get_current_project_id().to_string();
-                match c.borrow().db.create_page(
+                let outcome = c.borrow().db.create_page(
                     if pid.is_empty() { None } else { Some(&pid) },
                     None,
                     "Nova Página",
                     "# Nova Página\n\nComece a escrever aqui...",
-                ) {
+                );
+                match outcome {
                     Ok(pg) => {
                         app.set_current_page_id(pg.id.clone().into());
                         app.set_current_page_title(pg.name.into());
@@ -2179,7 +2103,8 @@ fn main() {
                         _ => {}
                     },
                     "issue" => {
-                        if let Ok(iss) = c.borrow().db.get_issue(id.as_str()) {
+                        let outcome = c.borrow().db.get_issue(id.as_str());
+                        if let Ok(iss) = outcome {
                             app.set_current_project_id(iss.project_id.clone().into());
                             app.set_active_screen("issues".into());
                             {
@@ -2192,7 +2117,8 @@ fn main() {
                         }
                     }
                     "page" => {
-                        if let Ok(pg) = c.borrow().db.get_page(id.as_str()) {
+                        let outcome = c.borrow().db.get_page(id.as_str());
+                        if let Ok(pg) = outcome {
                             if let Some(ref pid) = pg.project_id {
                                 app.set_current_project_id(pid.clone().into());
                                 c.borrow_mut().save_kv("ui_project_id", pid);
@@ -2218,6 +2144,9 @@ fn main() {
         let w = ui.as_weak();
         ui.on_check_external_updates(move || {
             if let Some(app) = w.upgrade() {
+                // Compara as versões ANTES de salvar o tamanho: save_kv atualiza last_data_version e,
+                // se viesse primeiro, engoliria a mudança feita por outro processo (API/MCP).
+                let changed_elsewhere = c.borrow().db.data_version() != c.borrow().last_data_version;
                 // Persiste tamanho lógico da janela caso o usuário tenha redimensionado
                 let sf = app.window().scale_factor().max(0.5);
                 let phys = app.window().size();
@@ -2230,18 +2159,10 @@ fn main() {
                     guard.save_kv("ui_win_h", &lh.to_string());
                 }
 
-                let current_v = c.borrow().db.data_version();
-                let last_v = c.borrow().last_data_version;
-                if current_v != last_v {
+                if changed_elsewhere {
                     c.borrow_mut().refresh_all(&app);
                 }
             }
-        });
-    }
-
-    if args.iter().any(|a| a == "--smoke-ui") {
-        slint::Timer::single_shot(std::time::Duration::from_millis(400), || {
-            let _ = slint::quit_event_loop();
         });
     }
 
@@ -2270,6 +2191,102 @@ fn main() {
             if let Some(app) = w.upgrade() { let _ = app.hide(); }
         });
     }
+}
+
+/// Abre só para leitura (sem migrar nem alterar o arquivo) e confere que é um banco do Nexo.
+fn backup_is_valid(path: &str) -> bool {
+    rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .and_then(|c| c.query_row("SELECT COUNT(*) FROM projects", [], |r| r.get::<_, i64>(0)))
+        .is_ok()
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+
+    // Modo CLI MCP stdio direto (ex.: `nexo mcp`)
+    if args.get(1).map(String::as_str) == Some("mcp") {
+        let db = Db::open_default().expect("Falha ao abrir banco SQLite");
+        let _ = db.backup_daily();
+        run_stdio(&db).expect("Erro no loop MCP stdio");
+        nexo::webhook::flush(std::time::Duration::from_secs(15));
+        return;
+    }
+
+    // `nexo --restore <backup.db>`: com o app FECHADO, troca o banco atual pelo backup (o antigo vira .antes-restore).
+    if let Some(i) = args.iter().position(|a| a == "--restore") {
+        let src = args.get(i + 1).expect("uso: nexo --restore <arquivo.db>");
+        let dst = nexo::db::default_db_path();
+        // valida o backup ANTES de mexer no banco atual: um caminho errado não pode deixar o app sem dados
+        if !backup_is_valid(src) {
+            eprintln!("Backup inválido ou não encontrado: {src}. Nada foi alterado.");
+            std::process::exit(1);
+        }
+        if dst.exists() {
+            std::fs::rename(&dst, dst.with_extension("db.antes-restore")).expect("não foi possível guardar o banco atual");
+        }
+        for ext in ["db-wal", "db-shm"] {
+            let _ = std::fs::remove_file(dst.with_extension(ext));
+        }
+        std::fs::copy(src, &dst).expect("falha ao copiar o backup");
+        println!("Banco restaurado de {src}. O anterior foi guardado em {}", dst.with_extension("db.antes-restore").display());
+        return;
+    }
+
+    let db = Db::open_default().expect("Falha ao inicializar banco Nexo");
+    if let Err(e) = db.backup_daily() {
+        eprintln!("Backup diário falhou: {e}");
+    }
+    let settings = db.get_settings();
+    let desired_port: u16 = nexo::db::env_var("PORT")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(settings.http_port);
+
+    // Modo servidor headless (útil para testes de integração e automação)
+    if args.iter().any(|a| a == "--headless") {
+        let port = spawn_http_server(db.path.clone(), desired_port, Arc::new(|| {}))
+            .expect("Falha ao iniciar servidor HTTP");
+        println!("Nexo headless ativo em http://127.0.0.1:{port} (API /api/v1 & MCP /mcp)");
+        loop {
+            std::thread::park();
+        }
+    }
+
+    let ui = AppWindow::new().expect("Falha ao criar janela nativa Slint");
+    let weak_for_http = ui.as_weak();
+    let actual_port = spawn_http_server(
+        db.path.clone(),
+        desired_port,
+        Arc::new(move || {
+            let w = weak_for_http.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(app) = w.upgrade() {
+                    app.invoke_check_external_updates();
+                }
+            });
+        }),
+    )
+    .unwrap_or(desired_port);
+
+    let ctrl = Rc::new(RefCell::new(UiController {
+        db,
+        collapsed_states: HashSet::new(),
+        last_data_version: 0,
+        last_win_size: (0, 0),
+        actual_port,
+        cal_offset: 0,
+    }));
+
+    ctrl.borrow_mut().restore_saved_ui_state(&ui);
+    ctrl.borrow_mut().refresh_all(&ui);
+    wire_callbacks(&ui, &ctrl);
+
+    if args.iter().any(|a| a == "--smoke-ui") {
+        slint::Timer::single_shot(std::time::Duration::from_millis(400), || {
+            let _ = slint::quit_event_loop();
+        });
+    }
+
+
     // shortcut: bandeja só no Windows (no Linux faltam gtk/appindicator para compilar); lá, fechar a janela encerra o app.
     #[cfg(windows)]
     {
@@ -2342,6 +2359,13 @@ mod ui_tests {
     fn app() -> (AppWindow, Rc<RefCell<UiController>>) {
         // cada teste roda em sua própria thread; o backend de teste é por thread e dispensa janela/display
         i_slint_backend_testing::init_no_event_loop();
+        // exportar/importar CSV usam a pasta de dados: aponta para uma temporária (uma por processo de teste)
+        static DATA: std::sync::Once = std::sync::Once::new();
+        DATA.call_once(|| {
+            let d = std::env::temp_dir().join(format!("nexo-ui-data-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::env::set_var("NEXO_DATA_DIR", d);
+        });
         let ctrl = UiController {
             db: Db::open_in_memory().unwrap(),
             collapsed_states: HashSet::new(),
@@ -2350,7 +2374,10 @@ mod ui_tests {
             actual_port: 43110,
             cal_offset: 0,
         };
-        (AppWindow::new().unwrap(), Rc::new(RefCell::new(ctrl)))
+        let ui = AppWindow::new().unwrap();
+        let ctrl = Rc::new(RefCell::new(ctrl));
+        wire_callbacks(&ui, &ctrl);
+        (ui, ctrl)
     }
 
     fn mk(db: &Db, pid: &str, name: &str, due: Option<&str>) -> nexo::db::Issue {
@@ -2505,5 +2532,612 @@ mod ui_tests {
         assert!(items("zzzinexistente").is_empty());
         // não explode com caracteres especiais de busca
         let _ = items("\"'*(");
+    }
+
+    // ---------- callbacks: o que o usuário dispara na janela ----------
+
+    fn boot() -> (AppWindow, Rc<RefCell<UiController>>) {
+        let (ui, c) = app();
+        c.borrow_mut().refresh_all(&ui);
+        (ui, c)
+    }
+    fn toast(ui: &AppWindow) -> (String, bool) {
+        (ui.get_toast_message().to_string(), ui.get_toast_is_error())
+    }
+    fn pid(ui: &AppWindow) -> String {
+        ui.get_current_project_id().to_string()
+    }
+    fn shown_items(ui: &AppWindow) -> Vec<String> {
+        ui.get_state_columns().iter().flat_map(|c| c.items.iter().map(|i| i.title.to_string()).collect::<Vec<_>>()).collect()
+    }
+    fn kv(c: &Rc<RefCell<UiController>>, k: &str) -> Option<String> {
+        c.borrow().db.get_kv(k)
+    }
+    fn new_issue(c: &Rc<RefCell<UiController>>, pid: &str, name: &str) -> nexo::db::Issue {
+        mk(&c.borrow().db, pid, name, None)
+    }
+    fn state_of(c: &Rc<RefCell<UiController>>, group: &str, pid: &str) -> String {
+        c.borrow().db.list_states(pid).unwrap().into_iter().find(|s| s.group == group).unwrap().id
+    }
+
+    #[test]
+    fn navigation_is_persisted_and_restored_on_next_launch() {
+        let (ui, c) = boot();
+        let first = pid(&ui);
+        ui.set_active_screen("home".into());
+        ui.invoke_select_project(first.clone().into());
+        assert_eq!(ui.get_active_screen(), "issues", "escolher projeto na Início abre os itens");
+        assert!(!ui.get_peek_open());
+
+        ui.invoke_set_screen("settings".into());
+        ui.invoke_set_settings_tab("mcp".into());
+        ui.invoke_set_layout_mode("kanban".into());
+        ui.invoke_toggle_sidebar_collapsed();
+        let dark = ui.get_dark_mode();
+        ui.invoke_toggle_theme();
+        assert_eq!(ui.get_dark_mode(), !dark);
+        assert_eq!(kv(&c, "theme").as_deref(), Some(if dark { "light" } else { "dark" }));
+        assert_eq!((kv(&c, "ui_screen").as_deref(), kv(&c, "ui_layout").as_deref(), kv(&c, "ui_sidebar_collapsed").as_deref()), (Some("settings"), Some("kanban"), Some("1")));
+
+        // uma janela nova, lendo o mesmo banco, volta exatamente onde parou
+        let ui2 = AppWindow::new().unwrap();
+        c.borrow_mut().restore_saved_ui_state(&ui2);
+        assert_eq!((ui2.get_active_screen().as_str(), ui2.get_layout_mode().as_str(), ui2.get_settings_tab().as_str()), ("settings", "kanban", "mcp"));
+        assert!(ui2.get_sidebar_collapsed());
+        assert_eq!(ui2.get_current_project_id().to_string(), first);
+        ui.invoke_toggle_sidebar_collapsed();
+        assert_eq!(kv(&c, "ui_sidebar_collapsed").as_deref(), Some("0"));
+
+        // calendário: avança, volta e zera
+        ui.invoke_cal_shift(1);
+        ui.invoke_cal_shift(1);
+        assert_eq!(c.borrow().cal_offset, 2);
+        ui.invoke_cal_shift(-1);
+        assert_eq!(c.borrow().cal_offset, 1);
+        ui.invoke_cal_shift(0);
+        assert_eq!(c.borrow().cal_offset, 0);
+    }
+
+    #[test]
+    fn filters_search_archived_and_group_collapse() {
+        let (ui, c) = boot();
+        let p = pid(&ui);
+        let db = c.borrow();
+        let label = db.db.create_label(&p, "urgente-ui", "#ff0000", "", None).unwrap().id;
+        let (a, _b) = (mk(&db.db, &p, "Alta prioridade", None), mk(&db.db, &p, "Baixa prioridade", None));
+        db.db.update_issue(&a.id, UpdateIssueInput { priority: Some("high".into()), labels: Some(vec![label.clone()]), ..Default::default() }).unwrap();
+        let low = db.db.list_issues(&IssueFilter { project_id: Some(p.clone()), search: Some("Baixa".into()), ..Default::default() }).unwrap()[0].id.clone();
+        db.db.update_issue(&low, UpdateIssueInput { priority: Some("low".into()), ..Default::default() }).unwrap();
+        drop(db);
+        ui.invoke_set_search_query("".into());
+        assert!(shown_items(&ui).len() >= 2);
+
+        ui.invoke_set_filter_priority("high".into());
+        let shown = shown_items(&ui);
+        assert!(shown.contains(&"Alta prioridade".to_string()) && !shown.contains(&"Baixa prioridade".to_string()), "{shown:?}");
+        assert_eq!(kv(&c, "ui_filter_priority").as_deref(), Some("high"));
+        ui.invoke_set_filter_priority("".into());
+        ui.invoke_set_filter_label(label.clone().into(), "urgente-ui".into());
+        assert_eq!(shown_items(&ui), ["Alta prioridade"]);
+        assert_eq!(ui.get_filter_label_name(), "urgente-ui");
+        ui.invoke_set_filter_label("".into(), "".into());
+        ui.invoke_set_search_query("Baixa".into());
+        assert_eq!(shown_items(&ui), ["Baixa prioridade"]);
+        ui.invoke_set_search_query("zzz-nada".into());
+        assert!(shown_items(&ui).is_empty());
+
+        // limpar tudo volta ao normal e zera o que foi salvo
+        ui.invoke_set_filter_priority("high".into());
+        ui.invoke_toggle_show_archived();
+        assert!(ui.get_show_archived());
+        ui.invoke_clear_all_filters();
+        assert_eq!((ui.get_filter_priority().as_str(), ui.get_filter_label_id().as_str(), ui.get_show_archived()), ("", "", false));
+        assert_eq!((kv(&c, "ui_filter_priority").as_deref(), kv(&c, "ui_show_archived").as_deref()), (Some(""), Some("0")));
+
+        // recolher grupo: liga e desliga, e persiste
+        let st = state_of(&c, "unstarted", &p);
+        ui.invoke_toggle_group_collapse(st.clone().into());
+        assert!(c.borrow().collapsed_states.contains(&st));
+        assert!(kv(&c, "ui_collapsed_states").unwrap().contains(&st));
+        assert!(ui.get_state_columns().iter().find(|col| col.state_id == st.as_str()).unwrap().collapsed);
+        ui.invoke_toggle_group_collapse(st.clone().into());
+        assert!(c.borrow().collapsed_states.is_empty());
+    }
+
+    #[test]
+    fn create_issue_modal_validates_and_creates() {
+        let (ui, c) = boot();
+        let p = pid(&ui);
+        let before = c.borrow().db.list_issues(&IssueFilter { project_id: Some(p.clone()), ..Default::default() }).unwrap().len();
+        let st = state_of(&c, "started", &p);
+        ui.invoke_open_create_issue(st.clone().into());
+        assert!(ui.get_create_issue_modal_open());
+        assert_eq!((ui.get_modal_issue_priority().as_str(), ui.get_modal_issue_state_id().as_str()), ("none", st.as_str()));
+
+        let submit = |t: &str, due: &str| ui.invoke_submit_create_issue(t.into(), "<p>d</p>".into(), st.clone().into(), "high".into(), due.into());
+        submit("   ", "");
+        assert!(ui.get_modal_issue_title_err() && ui.get_modal_issue_error().contains("título"));
+        submit("Com data ruim", "31/02/2026");
+        assert!(ui.get_modal_issue_due_err() && !ui.get_modal_issue_title_err(), "{}", ui.get_modal_issue_error());
+        let count = || c.borrow().db.list_issues(&IssueFilter { project_id: Some(p.clone()), ..Default::default() }).unwrap().len();
+        assert_eq!(count(), before, "erros não criam nada");
+
+        submit("Novo pelo modal", "15/12/2030");
+        assert_eq!(count(), before + 1);
+        assert!(!ui.get_create_issue_modal_open(), "fecha depois de criar");
+        assert!(toast(&ui).0.contains("criado") && !toast(&ui).1);
+        let made = c.borrow().db.list_issues(&IssueFilter { project_id: Some(p.clone()), search: Some("Novo pelo modal".into()), ..Default::default() }).unwrap();
+        assert_eq!((made[0].priority.as_str(), made[0].target_date.as_deref(), made[0].state.as_str()), ("high", Some("2030-12-15"), st.as_str()));
+
+        // "criar mais": o modal continua aberto com o título limpo
+        ui.invoke_open_create_issue("".into());
+        ui.set_create_more(true);
+        ui.invoke_submit_create_issue("Segundo".into(), "".into(), "".into(), "none".into(), "".into());
+        assert!(ui.get_create_issue_modal_open() && ui.get_modal_issue_title().is_empty());
+        assert_eq!(count(), before + 2);
+
+        // criação rápida
+        ui.invoke_quick_create_issue("  ".into(), "".into());
+        assert!(toast(&ui).1);
+        ui.set_quick_add_title("rascunho".into());
+        ui.invoke_quick_create_issue("Rápido".into(), "".into());
+        assert!(ui.get_quick_add_title().is_empty() && toast(&ui).0.contains("criado"));
+        assert_eq!(count(), before + 3);
+    }
+
+    #[test]
+    fn row_actions_cycle_state_priority_and_move_between_columns() {
+        let (ui, c) = boot();
+        let p = pid(&ui);
+        let it = new_issue(&c, &p, "Linha");
+        let states = c.borrow().db.list_states(&p).unwrap();
+        let cur = |c: &Rc<RefCell<UiController>>| c.borrow().db.get_issue(&it.id).unwrap();
+        let start = states.iter().position(|s| s.id == cur(&c).state).unwrap();
+
+        ui.invoke_cycle_issue_state(it.id.clone().into());
+        assert_eq!(cur(&c).state, states[(start + 1) % states.len()].id);
+        for _ in 0..states.len() - 1 {
+            ui.invoke_cycle_issue_state(it.id.clone().into());
+        }
+        assert_eq!(cur(&c).state, states[start].id, "dá a volta na lista de estados");
+
+        // mover colunas respeita os limites
+        ui.invoke_move_issue_column(it.id.clone().into(), -100);
+        assert_eq!(cur(&c).state, states[0].id);
+        ui.invoke_move_issue_column(it.id.clone().into(), -1);
+        assert_eq!(cur(&c).state, states[0].id, "não passa da primeira");
+        ui.invoke_move_issue_column(it.id.clone().into(), 100);
+        assert_eq!(cur(&c).state, states[states.len() - 1].id);
+        ui.invoke_move_issue_to_state(it.id.clone().into(), states[1].id.clone().into());
+        assert_eq!(cur(&c).state, states[1].id);
+        ui.invoke_move_issue_to_state("".into(), states[2].id.clone().into());
+        ui.invoke_move_issue_to_state(it.id.clone().into(), "".into());
+        assert_eq!(cur(&c).state, states[1].id, "ids vazios são ignorados");
+
+        // prioridade gira none → low → medium → high → urgent → none
+        let mut seen = vec![cur(&c).priority];
+        for _ in 0..5 {
+            ui.invoke_cycle_issue_priority(it.id.clone().into());
+            seen.push(cur(&c).priority);
+        }
+        assert_eq!(seen[0], seen[5]);
+        let uniq: HashSet<_> = seen.iter().collect();
+        assert_eq!(uniq.len(), 5, "{seen:?}");
+        ui.invoke_cycle_issue_state("nao-existe".into()); // não explode
+    }
+
+    #[test]
+    fn hover_drag_picks_the_column_under_the_pointer() {
+        let (ui, _c) = boot();
+        let cols: Vec<_> = ui.get_state_columns().iter().collect();
+        assert!(cols.len() >= 2);
+        ui.invoke_hover_list_drag(0.0);
+        assert_eq!(ui.get_drag_target_state_id(), cols[0].state_id);
+        ui.invoke_hover_list_drag(100000.0);
+        assert_eq!(ui.get_drag_target_state_id(), cols[cols.len() - 1].state_id);
+    }
+
+    #[test]
+    fn peek_edit_validates_and_saves() {
+        let (ui, c) = boot();
+        let p = pid(&ui);
+        let it = new_issue(&c, &p, "Original");
+        ui.invoke_open_issue_peek(it.id.clone().into());
+        assert!(ui.get_peek_open());
+        assert_eq!((ui.get_peek_key().to_string(), ui.get_peek_title().to_string()), (it.key.clone(), "Original".to_string()));
+        let get = || c.borrow().db.get_issue(&it.id).unwrap();
+
+        ui.invoke_save_peek_issue("  ".into(), "".into(), "".into(), "".into());
+        assert!(toast(&ui).1 && get().name == "Original");
+        ui.invoke_save_peek_issue("X".into(), "".into(), "99/99/2026".into(), "".into());
+        assert!(toast(&ui).0.contains("Data Inicial"), "{}", toast(&ui).0);
+        ui.invoke_save_peek_issue("X".into(), "".into(), "".into(), "32/01/2026".into());
+        assert!(toast(&ui).0.contains("Data Limite"), "{}", toast(&ui).0);
+        assert_eq!(get().name, "Original", "erros não gravam nada");
+
+        ui.invoke_save_peek_issue("Editado".into(), "<p>novo</p>".into(), "01/03/2030".into(), "15/03/2030".into());
+        let g = get();
+        assert_eq!((g.name.as_str(), g.start_date.as_deref(), g.target_date.as_deref(), g.description_html.as_str()), ("Editado", Some("2030-03-01"), Some("2030-03-15"), "<p>novo</p>"));
+        assert!(!toast(&ui).1);
+        // limpar as datas pelos campos vazios
+        ui.invoke_save_peek_issue("Editado".into(), "".into(), "".into(), "".into());
+        assert_eq!((get().start_date, get().target_date), (None, None));
+
+        let done = state_of(&c, "completed", &p);
+        ui.invoke_peek_set_state(done.clone().into());
+        assert_eq!(get().state, done);
+        assert!(get().completed_at.is_some());
+        ui.invoke_peek_set_priority("urgent".into());
+        assert_eq!(get().priority, "urgent");
+        let lb = c.borrow().db.create_label(&p, "peek-lb", "#00ff00", "", None).unwrap().id;
+        ui.invoke_peek_toggle_label(lb.clone().into());
+        assert_eq!(get().labels, vec![lb.clone()]);
+        ui.invoke_peek_toggle_label(lb.into());
+        assert!(get().labels.is_empty());
+    }
+
+    #[test]
+    fn peek_archive_and_delete() {
+        let (ui, c) = boot();
+        let p = pid(&ui);
+        let it = new_issue(&c, &p, "Para arquivar");
+        ui.invoke_open_issue_peek(it.id.clone().into());
+        ui.invoke_peek_toggle_archive();
+        assert!(toast(&ui).1, "aberto não arquiva: {}", toast(&ui).0);
+        assert!(ui.get_peek_open());
+
+        ui.invoke_peek_set_state(state_of(&c, "completed", &p).into());
+        ui.invoke_peek_toggle_archive();
+        assert_eq!(toast(&ui), ("Item arquivado.".into(), false));
+        assert!(!ui.get_peek_open(), "arquivado some da tela quando não se mostra arquivados");
+        assert!(c.borrow().db.get_issue(&it.id).unwrap().archived_at.is_some());
+        ui.invoke_open_issue_peek(it.id.clone().into());
+        ui.invoke_peek_toggle_archive();
+        assert_eq!(toast(&ui).0, "Item restaurado.");
+
+        ui.invoke_peek_delete_issue();
+        assert!(toast(&ui).0.contains(&it.key) && toast(&ui).0.contains("excluído"));
+        assert!(!ui.get_peek_open());
+        assert!(c.borrow().db.get_issue(&it.id).is_err());
+    }
+
+    #[test]
+    fn peek_subitems_comments_and_links() {
+        let (ui, c) = boot();
+        let p = pid(&ui);
+        let it = new_issue(&c, &p, "Pai");
+        ui.invoke_open_issue_peek(it.id.clone().into());
+
+        ui.invoke_peek_add_subissue(" ".into());
+        assert!(toast(&ui).1);
+        ui.invoke_peek_add_subissue("Filho".into());
+        let kids = c.borrow().db.list_issues(&IssueFilter { project_id: Some(p.clone()), search: Some("Filho".into()), ..Default::default() }).unwrap();
+        assert_eq!(kids[0].parent.as_deref(), Some(it.id.as_str()));
+        assert_eq!(ui.get_peek_subissues().row_count(), 1);
+
+        ui.invoke_peek_add_comment("".into());
+        assert!(toast(&ui).1);
+        ui.set_new_comment_text("rascunho".into());
+        ui.invoke_peek_add_comment("  Olá  ".into());
+        assert!(ui.get_new_comment_text().is_empty());
+        assert_eq!(ui.get_peek_comments().row_count(), 1);
+        let cid = c.borrow().db.list_comments(&it.id).unwrap()[0].id.clone();
+        ui.invoke_peek_delete_comment(cid.into());
+        assert_eq!(ui.get_peek_comments().row_count(), 0);
+
+        ui.invoke_peek_add_link("Doc".into(), "  ".into());
+        assert!(toast(&ui).1);
+        ui.invoke_peek_add_link("".into(), "exemplo.com/a".into());
+        let l = &c.borrow().db.list_links(&it.id).unwrap()[0].clone();
+        assert_eq!((l.url.as_str(), l.title.as_str()), ("https://exemplo.com/a", "https://exemplo.com/a"), "completa o https e usa a URL como título");
+        ui.invoke_peek_add_link("Já tem".into(), "http://x.org".into());
+        assert_eq!(ui.get_peek_links().row_count(), 2);
+        ui.invoke_peek_delete_link(l.id.clone().into());
+        assert_eq!(ui.get_peek_links().row_count(), 1);
+    }
+
+    #[test]
+    fn peek_relations_estimates_cycles_and_modules() {
+        let (ui, c) = boot();
+        let p = pid(&ui);
+        let (a, b) = (new_issue(&c, &p, "A"), new_issue(&c, &p, "B"));
+        ui.invoke_open_issue_peek(a.id.clone().into());
+
+        ui.invoke_peek_add_relation("blocking".into(), "  ".into());
+        assert!(toast(&ui).1 && toast(&ui).0.contains("chave"));
+        ui.invoke_peek_add_relation("blocking".into(), "ZZZ-999".into());
+        assert!(toast(&ui).1);
+        ui.set_new_relation_key(b.key.clone().into());
+        ui.invoke_peek_add_relation("blocking".into(), b.key.clone().into());
+        assert!(!toast(&ui).1, "{}", toast(&ui).0);
+        assert!(ui.get_new_relation_key().is_empty());
+        assert_eq!(ui.get_peek_relations().row_count(), 1);
+        assert!(c.borrow().db.get_issue(&b.id).unwrap().is_blocked);
+        ui.invoke_peek_add_relation("blocking".into(), b.key.clone().into());
+        assert!(toast(&ui).1, "duplicada");
+        ui.invoke_peek_remove_relation(b.id.clone().into());
+        assert_eq!(ui.get_peek_relations().row_count(), 0);
+
+        // estimativa exige escala; depois aceita só valores dela
+        ui.invoke_peek_set_estimate("5".into());
+        assert!(toast(&ui).1);
+        ui.invoke_set_estimate_system("fibonacci".into());
+        assert_eq!(toast(&ui), ("Escala de estimativa atualizada.".into(), false));
+        ui.invoke_peek_set_estimate("4".into());
+        assert!(toast(&ui).1);
+        ui.invoke_peek_set_estimate("8".into());
+        assert_eq!(c.borrow().db.get_issue(&a.id).unwrap().estimate_point.as_deref(), Some("8"));
+        ui.invoke_set_estimate_system("xpto".into());
+        assert!(toast(&ui).1);
+
+        // ciclo e módulo do item
+        let cy = c.borrow().db.create_cycle(&p, "Futuro", "", Some("2999-01-01".into()), Some("2999-01-14".into())).unwrap();
+        ui.invoke_peek_set_cycle(cy.id.clone().into());
+        assert_eq!(c.borrow().db.get_issue(&a.id).unwrap().cycle_id.as_deref(), Some(cy.id.as_str()));
+        let m = c.borrow().db.create_module(&p, "Mód", "", None, None, None).unwrap();
+        ui.invoke_peek_toggle_module(m.id.clone().into());
+        assert_eq!(c.borrow().db.get_issue(&a.id).unwrap().module_ids, vec![m.id.clone()]);
+        ui.invoke_peek_toggle_module(m.id.clone().into());
+        assert!(c.borrow().db.get_issue(&a.id).unwrap().module_ids.is_empty());
+    }
+
+    #[test]
+    fn cycle_and_module_screens() {
+        let (ui, c) = boot();
+        let p = pid(&ui);
+        ui.set_new_cycle_name("S1".into());
+        ui.invoke_create_cycle("S1".into(), "01/01/2090".into(), "14/01/2090".into());
+        assert_eq!(toast(&ui), ("Ciclo 'S1' criado.".into(), false));
+        assert!(ui.get_new_cycle_name().is_empty(), "limpa o formulário");
+        let cycles = c.borrow().db.list_cycles(&p, false).unwrap();
+        let s1 = cycles.iter().find(|x| x.name == "S1").unwrap().clone();
+        ui.invoke_create_cycle("Ruim".into(), "32/01/2090".into(), "".into());
+        assert!(toast(&ui).1 && toast(&ui).0.starts_with("Início"), "{}", toast(&ui).0);
+        ui.invoke_create_cycle("Ruim".into(), "01/01/2090".into(), "99/99/9999".into());
+        assert!(toast(&ui).0.starts_with("Fim"), "{}", toast(&ui).0);
+        ui.invoke_create_cycle("Sobreposto".into(), "05/01/2090".into(), "20/01/2090".into());
+        assert!(toast(&ui).1);
+        ui.invoke_archive_cycle(s1.id.clone().into());
+        assert!(toast(&ui).1, "ciclo futuro não arquiva");
+        ui.invoke_transfer_cycle(s1.id.clone().into(), s1.id.clone().into());
+        assert!(toast(&ui).1);
+        ui.invoke_set_filter_cycle(s1.id.clone().into(), "S1".into());
+        assert_eq!((ui.get_filter_cycle_name().as_str(), ui.get_active_screen().as_str()), ("S1", "issues"));
+        assert_eq!(kv(&c, "ui_screen").as_deref(), Some("issues"));
+        ui.invoke_set_filter_cycle("".into(), "".into());
+        ui.invoke_delete_cycle(s1.id.clone().into());
+        assert!(toast(&ui).0.contains("excluído") && c.borrow().db.get_cycle(&s1.id).is_err());
+
+        ui.invoke_create_module("Login".into(), "".into(), "31/12/2030".into());
+        assert_eq!(toast(&ui), ("Módulo 'Login' criado.".into(), false));
+        let m = c.borrow().db.list_modules(&p, false).unwrap().into_iter().find(|m| m.name == "Login").unwrap();
+        assert_eq!(m.target_date.as_deref(), Some("2030-12-31"));
+        ui.invoke_create_module("Ruim".into(), "".into(), "xx".into());
+        assert!(toast(&ui).0.starts_with("Alvo"), "{}", toast(&ui).0);
+        ui.invoke_set_module_status(m.id.clone().into(), "paused".into());
+        assert_eq!(c.borrow().db.get_module(&m.id).unwrap().status, "paused");
+        ui.invoke_set_module_status(m.id.clone().into(), "feito".into());
+        assert!(toast(&ui).1);
+        ui.invoke_set_filter_module(m.id.clone().into(), "Login".into());
+        assert_eq!(ui.get_filter_module_name(), "Login");
+        ui.invoke_delete_module(m.id.clone().into());
+        assert!(c.borrow().db.get_module(&m.id).is_err());
+    }
+
+    #[test]
+    fn project_state_and_label_forms() {
+        let (ui, c) = boot();
+        // novo projeto: valida nome e sigla, recusa repetida, e abre o criado
+        ui.invoke_submit_create_project("".into(), "ABC".into(), "🚀".into(), "".into());
+        assert!(ui.get_modal_proj_name_err());
+        ui.invoke_submit_create_project("Novo".into(), "A".into(), "🚀".into(), "".into());
+        assert!(ui.get_modal_proj_ident_err() && !ui.get_modal_proj_name_err());
+        ui.set_create_project_modal_open(true);
+        ui.invoke_submit_create_project(" Novo ".into(), "nov".into(), "🚀".into(), "desc".into());
+        let np = c.borrow().db.list_projects(false).unwrap().into_iter().find(|p| p.identifier == "NOV").expect("sigla em maiúsculas");
+        assert_eq!(np.name, "Novo");
+        assert_eq!((pid(&ui), ui.get_active_screen().as_str(), ui.get_create_project_modal_open()), (np.id.clone(), "issues", false));
+        assert!(toast(&ui).0.contains("NOV"));
+        ui.invoke_submit_create_project("Outro".into(), "NOV".into(), "🚀".into(), "".into());
+        assert!(ui.get_modal_proj_ident_err() && !ui.get_modal_proj_error().is_empty());
+
+        ui.invoke_save_current_project("".into(), "📦".into(), "".into());
+        assert!(toast(&ui).1);
+        ui.invoke_save_current_project("Renomeado".into(), "📦".into(), "nova desc".into());
+        assert_eq!(c.borrow().db.get_project(&np.id).unwrap().name, "Renomeado");
+        assert_eq!(ui.get_current_project_name(), "Renomeado");
+
+        // estados
+        ui.invoke_create_project_state("".into(), "started".into(), "#112233".into());
+        assert!(toast(&ui).1);
+        ui.invoke_create_project_state("Revisão".into(), "started".into(), "azul".into());
+        assert!(toast(&ui).1, "cor inválida");
+        ui.set_new_state_name("Revisão".into());
+        ui.invoke_create_project_state("Revisão".into(), "started".into(), "#112233".into());
+        assert!(ui.get_new_state_name().is_empty() && toast(&ui).0.contains("Revisão"));
+        let st = c.borrow().db.list_states(&np.id).unwrap().into_iter().find(|s| s.name == "Revisão").unwrap();
+        let it = c.borrow().db.create_issue(CreateIssueInput { project_id: np.id.clone(), name: "Usa".into(), state: Some(st.id.clone()), ..Default::default() }).unwrap();
+        ui.invoke_delete_project_state(st.id.clone().into());
+        assert!(toast(&ui).1, "estado em uso não sai");
+        c.borrow().db.delete_issue(&it.id).unwrap();
+        ui.invoke_delete_project_state(st.id.clone().into());
+        assert_eq!(toast(&ui), ("Estado removido.".into(), false));
+
+        // etiquetas
+        ui.invoke_create_project_label("".into(), "#ff0000".into());
+        assert!(toast(&ui).1);
+        ui.invoke_create_project_label("bug".into(), "vermelho".into());
+        assert!(toast(&ui).1);
+        ui.invoke_create_project_label("bug".into(), "#ff0000".into());
+        assert!(toast(&ui).0.contains("criada"));
+        ui.invoke_create_project_label("BUG".into(), "#ff0000".into());
+        assert!(toast(&ui).1, "nome repetido: {}", toast(&ui).0);
+        let lb = c.borrow().db.list_labels(&np.id).unwrap();
+        assert_eq!(lb.len(), 1);
+        ui.invoke_delete_project_label(lb[0].id.clone().into());
+        assert!(c.borrow().db.list_labels(&np.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn pages_screen() {
+        let (ui, c) = boot();
+        ui.invoke_create_new_page();
+        let id = ui.get_current_page_id().to_string();
+        assert!(!id.is_empty() && toast(&ui).0.contains("Nova página"));
+        assert_eq!(kv(&c, "ui_page_id").as_deref(), Some(id.as_str()));
+
+        ui.invoke_save_current_page("  ".into(), "x".into());
+        assert!(toast(&ui).1);
+        ui.invoke_save_current_page("Manual".into(), "# Texto".into());
+        let pg = c.borrow().db.get_page(&id).unwrap();
+        assert_eq!((pg.name.as_str(), pg.description_html.as_str()), ("Manual", "# Texto"));
+
+        // bloqueada: não salva
+        ui.invoke_toggle_current_page_lock();
+        assert!(ui.get_current_page_locked() && toast(&ui).0 == "Página bloqueada.");
+        ui.invoke_save_current_page("Mudou".into(), "outro".into());
+        assert!(toast(&ui).1);
+        assert_eq!(c.borrow().db.get_page(&id).unwrap().name, "Manual");
+        ui.invoke_toggle_current_page_lock();
+        assert_eq!(toast(&ui).0, "Página desbloqueada.");
+
+        // selecionar outra página e voltar carrega título e corpo
+        ui.invoke_create_new_page();
+        let other = ui.get_current_page_id().to_string();
+        assert_ne!(other, id);
+        ui.invoke_select_page(id.clone().into());
+        assert_eq!((ui.get_current_page_title().as_str(), ui.get_current_page_body().as_str()), ("Manual", "# Texto"));
+        ui.invoke_select_page("nao-existe".into());
+        assert_eq!(ui.get_current_page_id().as_str(), id.as_str(), "id inválido mantém a página aberta");
+
+        ui.set_current_page_archived(false);
+        ui.invoke_toggle_current_page_archive();
+        assert!(c.borrow().db.get_page(&id).unwrap().archived_at.is_some());
+        assert_ne!(ui.get_current_page_id().as_str(), id.as_str(), "arquivada sai da lista e a seleção passa para outra");
+
+        // excluir apaga a página aberta no momento
+        let open_now = ui.get_current_page_id().to_string();
+        ui.invoke_delete_current_page();
+        assert!(c.borrow().db.get_page(&open_now).is_err());
+        assert_ne!(ui.get_current_page_id().as_str(), open_now.as_str());
+        assert_eq!(toast(&ui).0, "Página excluída.");
+    }
+
+    #[test]
+    fn data_actions_backup_export_import_and_api_key() {
+        let dir = std::env::temp_dir().join(format!("nexo-ui-db-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (ui, c) = app();
+        // banco em arquivo: o backup do dia só existe se houver caminho real
+        c.borrow_mut().db = Db::open(&dir.join("n.db")).unwrap();
+        c.borrow_mut().refresh_all(&ui);
+        ui.invoke_backup_now();
+        assert!(toast(&ui).0.starts_with("Backup salvo em") && !toast(&ui).1, "{}", toast(&ui).0);
+        ui.invoke_backup_now();
+        assert_eq!(toast(&ui), ("O backup de hoje já existe.".into(), false));
+
+        let old = ui.get_api_key().to_string();
+        ui.invoke_regenerate_api_key();
+        assert_ne!(ui.get_api_key().to_string(), old);
+        assert_eq!(ui.get_api_key().to_string(), c.borrow().db.get_settings().api_key);
+        assert!(toast(&ui).0.contains("X-API-Key"));
+
+        // exportar escreve JSON + CSV na pasta de dados
+        ui.invoke_export_data();
+        assert!(toast(&ui).0.starts_with("Exportado") && !toast(&ui).1, "{}", toast(&ui).0);
+        let exports = nexo::db::default_data_dir().join("exports");
+        let names: Vec<String> = std::fs::read_dir(&exports).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into()).collect();
+        assert!(names.iter().any(|n| n.ends_with(".json")) && names.iter().any(|n| n.ends_with(".csv")), "{names:?}");
+
+        // importar: sem arquivo orienta onde colocar; com arquivo cria e ignora repetidos
+        let imp = nexo::db::default_data_dir().join("imports");
+        let _ = std::fs::remove_dir_all(&imp);
+        ui.invoke_import_csv();
+        assert!(toast(&ui).1 && toast(&ui).0.contains("importar.csv"), "{}", toast(&ui).0);
+        std::fs::create_dir_all(&imp).unwrap();
+        std::fs::write(imp.join("importar.csv"), "nome;prioridade\nImportado A;alta\nImportado B;baixa\n").unwrap();
+        ui.invoke_import_csv();
+        assert!(toast(&ui).0.starts_with("2 itens importados") && !toast(&ui).1, "{}", toast(&ui).0);
+        ui.invoke_import_csv();
+        assert!(toast(&ui).0.starts_with("0 itens importados"), "repetidos ignorados: {}", toast(&ui).0);
+        assert!(shown_items(&ui).iter().any(|t| t == "Importado A"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn command_palette_actions_and_navigation() {
+        let (ui, c) = boot();
+        let p = pid(&ui);
+        ui.invoke_update_palette_query("Criar".into());
+        assert!(ui.get_palette_items().row_count() >= 3);
+
+        let act = |id: &str| ui.invoke_activate_palette_item("action".into(), id.into());
+        act("create_issue");
+        assert!(ui.get_create_issue_modal_open());
+        act("create_project");
+        assert!(ui.get_create_project_modal_open() && ui.get_modal_proj_name().is_empty());
+        let before = ui.get_dark_mode();
+        act("toggle_theme");
+        assert_eq!(ui.get_dark_mode(), !before);
+        act("go_home");
+        assert_eq!(ui.get_active_screen(), "home");
+        act("go_mcp");
+        assert_eq!((ui.get_active_screen().as_str(), ui.get_settings_tab().as_str()), ("settings", "mcp"));
+        // alternar layout percorre a lista inteira e volta ao início
+        ui.invoke_set_layout_mode("list".into());
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            act("toggle_layout");
+            seen.push(ui.get_layout_mode().to_string());
+            assert_eq!(ui.get_active_screen(), "issues");
+        }
+        assert_eq!(seen, ["kanban", "spreadsheet", "calendar", "list"]);
+        let pages_before = c.borrow().db.list_pages(None, false).unwrap().len();
+        act("create_page");
+        assert_eq!(ui.get_active_screen(), "pages");
+        assert_eq!(c.borrow().db.list_pages(None, false).unwrap().len(), pages_before + 1);
+        act("acao-desconhecida"); // ignorada
+
+        // abrir um item pela paleta seleciona o projeto e abre o painel lateral
+        let it = new_issue(&c, &p, "Achado na paleta");
+        ui.set_active_screen("home".into());
+        ui.invoke_activate_palette_item("issue".into(), it.id.clone().into());
+        assert_eq!((ui.get_active_screen().as_str(), ui.get_peek_open(), ui.get_peek_id().to_string()), ("issues", true, it.id.clone()));
+        ui.invoke_activate_palette_item("issue".into(), "nao-existe".into());
+
+        // abrir uma página pela paleta
+        let pg = c.borrow().db.create_page(Some(&p), None, "Wiki do projeto", "<p>x</p>").unwrap();
+        ui.invoke_activate_palette_item("page".into(), pg.id.clone().into());
+        assert_eq!((ui.get_active_screen().as_str(), ui.get_current_page_title().as_str()), ("pages", "Wiki do projeto"));
+        ui.invoke_activate_palette_item("tipo-novo".into(), "x".into()); // ignorado
+    }
+
+    #[test]
+    fn external_changes_refresh_the_window_and_masks_work() {
+        let dir = std::env::temp_dir().join(format!("nexo-ui-ext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (ui, c) = app();
+        c.borrow_mut().db = Db::open(&dir.join("e.db")).unwrap();
+        c.borrow_mut().refresh_all(&ui);
+        let p = pid(&ui);
+        // outro processo (API/MCP) grava no mesmo arquivo: a janela só percebe ao checar
+        let other = Db::open(&dir.join("e.db")).unwrap();
+        mk(&other, &p, "Veio da API", None);
+        assert!(!ui.get_recent_issues().iter().any(|i| i.title == "Veio da API"));
+        ui.invoke_check_external_updates();
+        assert!(ui.get_recent_issues().iter().any(|i| i.title == "Veio da API"));
+        let v = c.borrow().last_data_version;
+        ui.invoke_check_external_updates();
+        assert_eq!(c.borrow().last_data_version, v, "sem mudança nova, não recarrega");
+
+        // máscaras e utilitários ligados à janela
+        let m = InputMasks::get(&ui);
+        assert_eq!(m.invoke_apply("date".into(), "15122026".into()), "15/12/2026");
+        assert_eq!(m.invoke_apply("ident".into(), "web-1".into()), mask_project_ident("web-1"));
+        assert_eq!(m.invoke_apply("hex".into(), "ff00aa".into()), mask_hex_color("ff00aa"));
+        assert_eq!(m.invoke_apply("outro".into(), "intacto".into()), "intacto");
+        assert_eq!(ui.invoke_suggest_project_sigla("Meu Projeto Legal".into()), suggest_project_ident("Meu Projeto Legal"));
+        assert_eq!(ui.invoke_scale_path("M 0 0 L 100 100".into(), 50.0, 20.0), "M 0.0 0.0 L 50.0 20.0");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
