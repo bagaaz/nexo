@@ -355,6 +355,18 @@ pub fn module_status_label_pt(s: &str) -> &'static str {
     }
 }
 
+/// Data do CSV: vazia = sem data; aceita AAAA-MM-DD e DD/MM/AAAA (Excel pt-BR); devolve sempre ISO.
+fn csv_date(v: &str) -> Result<Option<String>, String> {
+    if v.is_empty() {
+        return Ok(None);
+    }
+    ["%Y-%m-%d", "%d/%m/%Y"]
+        .iter()
+        .find_map(|f| chrono::NaiveDate::parse_from_str(v, f).ok())
+        .map(|d| Some(d.format("%Y-%m-%d").to_string()))
+        .ok_or_else(|| format!("data inválida '{v}' (use AAAA-MM-DD ou DD/MM/AAAA)"))
+}
+
 /// Parser CSV RFC 4180 (aspas, separadores e quebras de linha dentro de campos). Separador: vírgula ou ponto e vírgula.
 fn parse_csv(src: &str) -> Vec<Vec<String>> {
     // O Excel em pt-BR exporta com ';': decide pelo cabeçalho (primeira linha).
@@ -962,14 +974,18 @@ impl Db {
                 "urgente" => "urgent", "alta" => "high", "média" | "media" => "medium", "baixa" => "low", "nenhuma" => "none", p => p,
             }.to_string();
             let opt = |v: String| (!v.is_empty()).then_some(v);
+            let (start, due) = match (csv_date(&cell(c_start)), csv_date(&cell(c_due))) {
+                (Ok(s), Ok(d)) => (s, d),
+                (Err(e), _) | (_, Err(e)) => { erros.push(format!("linha {}: {e}", n + 1)); continue; }
+            };
             let r = self.create_issue(CreateIssueInput {
                 project_id: project_id.into(),
                 name: cell(Some(c_name)),
                 description_html: opt(cell(c_desc)).map(|d| format!("<p>{}</p>", d.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"))),
                 state: opt(cell(c_state)),
                 priority: opt(prio),
-                start_date: opt(cell(c_start)),
-                target_date: opt(cell(c_due)),
+                start_date: start,
+                target_date: due,
                 labels: Some(label_ids),
                 ..Default::default()
             });
