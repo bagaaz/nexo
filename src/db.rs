@@ -3874,4 +3874,57 @@ mod tests {
         assert!(db.list_pages(None, false).unwrap().iter().all(|p| p.name != "Página fantasma"));
         assert!(db.search_pages("fantasma").unwrap().is_empty());
     }
+
+    #[test]
+    fn strip_html_and_label_helpers() {
+        assert_eq!(strip_html("<p>Olá <b>mundo</b></p><p>linha 2</p>"), "Olá mundo linha 2");
+        assert_eq!(strip_html("<div>a</div>\n\n  <span>b</span>"), "a b");
+        assert_eq!(strip_html("sem tags"), "sem tags");
+        assert_eq!(strip_html(""), "");
+        assert_eq!(strip_html("<br>"), "");
+
+        // toda relação tem inverso, e o inverso do inverso volta ao original
+        for t in ["blocked_by", "blocking", "relates_to", "duplicate", "duplicate_of", "start_before", "start_after", "finish_before", "finish_after", "implemented_by", "implements"] {
+            if let Some(inv) = relation_inverse(t) {
+                assert_eq!(relation_inverse(inv), Some(t), "{t} <-> {inv}");
+            }
+        }
+        assert_eq!(relation_inverse("blocking"), Some("blocked_by"));
+        assert_eq!(relation_inverse("relates_to"), Some("relates_to"));
+        assert_eq!(relation_inverse("inexistente"), None);
+
+        assert!(estimate_system_label_pt("fibonacci").starts_with("Fibonacci"));
+        assert_eq!(estimate_system_label_pt("xpto"), "Sem estimativa");
+        assert_eq!(module_status_label_pt("in-progress"), "Em andamento");
+        assert_eq!(module_status_label_pt("xpto"), "—");
+        for s in ["backlog", "planned", "in-progress", "paused", "completed", "cancelled"] {
+            assert_ne!(module_status_label_pt(s), "—", "{s}");
+        }
+    }
+
+    #[test]
+    fn backup_rotation_keeps_seven_and_backup_is_usable() {
+        let dir = std::env::temp_dir().join(format!("nexo-rot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir.join("t.db")).unwrap();
+        db.create_project("No backup", "BKP", "", "").unwrap();
+        let bk = dir.join("backups");
+        std::fs::create_dir_all(&bk).unwrap();
+        for d in 1..=9 {
+            std::fs::write(bk.join(format!("nexo-2020-01-0{d}.db")), b"velho").unwrap();
+        }
+        std::fs::write(bk.join("anotacao.txt"), b"nao e backup").unwrap();
+        let made = db.backup_daily().unwrap().unwrap();
+        let mut names: Vec<String> = std::fs::read_dir(&bk).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into()).collect();
+        names.sort();
+        let dbs: Vec<_> = names.iter().filter(|n| n.starts_with("nexo-")).collect();
+        assert_eq!(dbs.len(), 7, "{names:?}");
+        assert!(!names.contains(&"nexo-2020-01-01.db".to_string()) && !names.contains(&"nexo-2020-01-03.db".to_string()), "os mais antigos saem");
+        assert!(names.contains(&"nexo-2020-01-09.db".to_string()));
+        assert!(names.contains(&"anotacao.txt".to_string()), "arquivos que não são backup ficam");
+        // o backup novo abre como banco completo, com os dados
+        let copy = Db::open(&made).unwrap();
+        assert!(copy.list_projects(false).unwrap().iter().any(|p| p.identifier == "BKP"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

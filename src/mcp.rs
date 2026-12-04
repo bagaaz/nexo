@@ -954,10 +954,10 @@ fn dispatch_planning(db: &Db, resource: &str, action: &str, args: &Value) -> Res
 }
 
 const PQL_REFERENCE: &str = "\
-Nexo PQL Reference (conjunções com AND):
+Nexo PQL Reference (AND, OR e parênteses; AND precede OR):
 - Campos: priority ('urgent'|'high'|'medium'|'low'|'none'), stateGroup ('backlog'|'unstarted'|'started'|'completed'|'cancelled'), state (UUID), project (UUID), label (UUID), dueDate ('YYYY-MM-DD' ou today()), startDate, id ('APP-1'), title ~ 'texto', text ~ 'texto'
 - Predicados: isOverdue(), hasNoLabel(), isTopLevel(), isSubWorkItem(), stateGroup IN openStates(), stateGroup IN closedStates(), stateGroup IN activeStates()
-- Exemplo: priority = \"urgent\" AND stateGroup IN openStates()";
+- Exemplos: priority = \"urgent\" AND stateGroup IN openStates()\n- (priority = \"urgent\" OR isOverdue()) AND hasNoLabel()";
 
 fn tool_definitions() -> Value {
     json!([
