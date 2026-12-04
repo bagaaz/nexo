@@ -1,3 +1,4 @@
+use std::io::Read;
 use crate::db::{estimate_values, CreateIssueInput, Db, IssueFilter, UpdateIssueInput};
 use crate::mcp::handle_mcp_raw;
 use serde::Serialize;
@@ -139,6 +140,8 @@ fn paginate<T: Serialize>(items: Vec<T>, query: &HashMap<String, String>) -> Val
     })
 }
 
+const MAX_BODY: u64 = 16 << 20;
+
 fn handle_http_request(db: &Db, mut req: Request) -> bool {
     let method = req.method().clone();
     if method == Method::Options {
@@ -191,8 +194,13 @@ fn handle_http_request(db: &Db, mut req: Request) -> bool {
         return false;
     }
 
+    // Teto no corpo: sem ele um POST gigante (ou sem Content-Length) enche a memória. 16 MiB cobre um CSV grande.
     let mut body_str = String::new();
-    let _ = req.as_reader().read_to_string(&mut body_str);
+    let _ = req.as_reader().take(MAX_BODY + 1).read_to_string(&mut body_str);
+    if body_str.len() as u64 > MAX_BODY {
+        let _ = req.respond(json_response(413, json!({ "error": "Corpo da requisição grande demais (máximo 16 MiB)." })));
+        return false;
+    }
 
     // Endpoint MCP Streamable HTTP (/mcp ou /http/api-key/mcp)
     if (path == "/mcp" || path == "/http/api-key/mcp") && method == Method::Post {

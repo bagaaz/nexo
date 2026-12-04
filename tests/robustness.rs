@@ -145,3 +145,20 @@ fn a_stalled_client_does_not_block_others() {
     assert!(t.elapsed().as_secs() < 5, "cliente parado bloqueou o servidor por {:?}", t.elapsed());
     drop(c);
 }
+
+#[test]
+fn oversized_body_gets_413_and_the_server_keeps_working() {
+    let s = start("big");
+    // 17 MiB de um JSON válido: acima do teto de 16 MiB
+    let big = format!(r#"{{"name":"{}","identifier":"BIG"}}"#, "a".repeat(17 << 20));
+    let (st, body) = s.raw("POST", "/api/v1/workspaces/local/projects/", big.as_bytes());
+    assert!(st == 413 || st == 0, "esperava 413 (ou conexão cortada), veio {st} {body:.100}");
+    s.alive();
+    // logo abaixo do teto ainda é aceito
+    let ok = format!(r#"{{"name":"{}","identifier":"OKK"}}"#, "a".repeat(1 << 20));
+    assert_eq!(s.raw("POST", "/api/v1/workspaces/local/projects/", ok.as_bytes()).0, 201);
+    // o MCP tem o mesmo teto
+    let (st, _) = s.raw("POST", "/mcp", "x".repeat(17 << 20).as_bytes());
+    assert!(st == 413 || st == 0, "{st}");
+    s.alive();
+}

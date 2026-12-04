@@ -2365,6 +2365,14 @@ mod ui_tests {
     fn app() -> (AppWindow, Rc<RefCell<UiController>>) {
         // cada teste roda em sua própria thread; o backend de teste é por thread e dispensa janela/display
         i_slint_backend_testing::init_no_event_loop();
+        new_app()
+    }
+
+    fn new_app() -> (AppWindow, Rc<RefCell<UiController>>) {
+        new_app_with(Db::open_in_memory().unwrap())
+    }
+
+    fn new_app_with(db: Db) -> (AppWindow, Rc<RefCell<UiController>>) {
         // exportar/importar CSV usam a pasta de dados: aponta para uma temporária (uma por processo de teste)
         static DATA: std::sync::Once = std::sync::Once::new();
         DATA.call_once(|| {
@@ -2373,7 +2381,7 @@ mod ui_tests {
             std::env::set_var("NEXO_DATA_DIR", d);
         });
         let ctrl = UiController {
-            db: Db::open_in_memory().unwrap(),
+            db,
             collapsed_states: HashSet::new(),
             last_data_version: 0,
             last_win_size: (0, 0),
@@ -3156,5 +3164,156 @@ mod ui_tests {
         let (m, err) = plane_import_report(Ok(warn));
         assert!(err && m.ends_with("2 aviso(s), ex.: a"), "{m}");
         assert_eq!(plane_import_report(Err("sem rede".into())), ("Falha ao importar do Plane: sem rede".to_string(), true));
+    }
+
+    // ---------- renderização real (software, sem janela) ----------
+
+    struct Headless(Rc<slint::platform::software_renderer::MinimalSoftwareWindow>);
+    impl slint::platform::Platform for Headless {
+        fn create_window_adapter(&self) -> Result<Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn png(w: u32, h: u32, px: &[slint::Rgb8Pixel]) -> Vec<u8> {
+        use std::io::Write;
+        let chunk = |out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]| {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            let mut crc = flate2::Crc::new();
+            crc.update(kind);
+            crc.update(data);
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            out.extend_from_slice(&crc.sum().to_be_bytes());
+        };
+        let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
+        for row in px.chunks(w as usize) {
+            raw.push(0);
+            raw.extend(row.iter().flat_map(|p| [p.r, p.g, p.b]));
+        }
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        z.write_all(&raw).unwrap();
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&w.to_be_bytes());
+        ihdr.extend_from_slice(&h.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        chunk(&mut out, b"IHDR", &ihdr);
+        chunk(&mut out, b"IDAT", &z.finish().unwrap());
+        chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    /// Renderiza cada tela em três tamanhos (mínimo, padrão, grande). Confere que há conteúdo de verdade
+    /// (não só o fundo) e, com NEXO_SNAPSHOT_DIR definido, grava os PNG para inspeção visual.
+    #[test]
+    fn every_screen_renders_real_content_at_all_sizes() {
+        use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+        let win = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(Headless(win.clone()))).unwrap();
+        let (ui, c) = new_app();
+        c.borrow_mut().refresh_all(&ui);
+        ui.show().unwrap();
+        let dir = std::env::var("NEXO_SNAPSHOT_DIR").ok().map(std::path::PathBuf::from);
+        if let Some(d) = &dir {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        for screen in ["home", "issues", "pages", "settings"] {
+            ui.set_active_screen(screen.into());
+            for (w, h) in [(760u32, 480u32), (1080, 640), (1600, 900)] {
+                win.set_size(slint::PhysicalSize::new(w, h));
+                // deixa as animações (200–210ms) terminarem; senão o primeiro quadro sai com a barra lateral pela metade
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                slint::platform::update_timers_and_animations();
+                let mut buf = vec![slint::Rgb8Pixel::default(); (w * h) as usize];
+                let mut drew = false;
+                win.draw_if_needed(|r| { r.render(&mut buf, w as usize); drew = true; });
+                assert!(drew, "{screen} {w}x{h}: nada desenhado");
+                let colors: HashSet<(u8, u8, u8)> = buf.iter().map(|p| (p.r, p.g, p.b)).collect();
+                assert!(colors.len() >= 8, "{screen} {w}x{h}: só {} cores — tela em branco?", colors.len());
+                let bg = buf[0];
+                let content = buf.iter().filter(|p| (p.r, p.g, p.b) != (bg.r, bg.g, bg.b)).count();
+                assert!(content * 100 / buf.len() >= 3, "{screen} {w}x{h}: {content} px de conteúdo");
+                if let Some(d) = &dir {
+                    std::fs::write(d.join(format!("{screen}_{w}x{h}.png")), png(w, h, &buf)).unwrap();
+                }
+            }
+        }
+    }
+
+    // ---------- callback import-plane com loop de eventos de verdade ----------
+
+    /// O callback importa em outra thread e devolve o resultado via `invoke_from_event_loop`: só funciona com
+    /// um loop de eventos, e o backend de teste com loop só pode ser iniciado UMA vez por processo.
+    /// Por isso o teste se reexecuta como processo filho (variável NEXO_CHILD_LOOP) e o corpo roda lá.
+    #[test]
+    fn import_plane_callback_reports_through_the_event_loop() {
+        if std::env::var("NEXO_CHILD_LOOP").is_err() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "ui_tests::import_plane_callback_reports_through_the_event_loop", "--nocapture", "--test-threads=1"])
+                .env("NEXO_CHILD_LOOP", "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "filho falhou:\n{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        i_slint_backend_testing::init_integration_test_with_system_time();
+
+        // "Plane" falso: um projeto com um item; exige X-API-Key = "k"
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://127.0.0.1:{}", server.server_addr().to_ip().unwrap().port());
+        std::thread::spawn(move || {
+            for req in server.incoming_requests() {
+                let url = req.url().to_string();
+                let authed = req.headers().iter().any(|h| h.field.equiv("X-API-Key") && h.value.as_str() == "k");
+                let page = |items: serde_json::Value| serde_json::json!({ "results": items, "next_page_results": false, "next_cursor": "" });
+                let (code, body) = if !authed {
+                    (401, serde_json::json!({}))
+                } else if url.contains("/comments/") || url.contains("/links/") || url.contains("/states/") || url.contains("/labels/") {
+                    (200, page(serde_json::json!([])))
+                } else if url.contains("/projects/p1/work-items/") {
+                    (200, page(serde_json::json!([{ "id": "i1", "sequence_id": 1, "name": "Veio do Plane", "labels": [] }])))
+                } else if url.contains("/workspaces/ws/projects/") {
+                    (200, page(serde_json::json!([{ "id": "p1", "name": "Importado", "identifier": "IMP", "description": "" }])))
+                } else {
+                    (404, serde_json::json!({}))
+                };
+                let _ = req.respond(tiny_http::Response::from_string(body.to_string()).with_status_code(code));
+            }
+        });
+
+        let path = std::env::temp_dir().join(format!("nexo-ui-import-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let (ui, _c) = new_app_with(Db::open(&path).unwrap());
+
+        // dispara o callback como o botão faz (ele marca "ocupado" antes) e espera o loop devolver o resultado
+        let run = |key: &str| -> (String, bool) {
+            ui.set_plane_busy(true);
+            ui.invoke_import_plane(base.clone().into(), "ws".into(), key.into());
+            let timer = slint::Timer::default();
+            let w = ui.as_weak();
+            let started = std::time::Instant::now();
+            timer.start(slint::TimerMode::Repeated, std::time::Duration::from_millis(20), move || {
+                let done = w.upgrade().map(|u| !u.get_plane_busy()).unwrap_or(true);
+                if done || started.elapsed().as_secs() > 20 {
+                    let _ = slint::quit_event_loop();
+                }
+            });
+            slint::run_event_loop().unwrap();
+            assert!(!ui.get_plane_busy(), "o import não terminou em 20s");
+            toast(&ui)
+        };
+
+        let (msg, is_err) = run("errada");
+        assert!(is_err && msg.starts_with("Falha ao importar do Plane"), "{msg}");
+        assert!(Db::open(&path).unwrap().list_projects(true).unwrap().iter().all(|p| p.identifier != "IMP"), "importou com a chave errada");
+
+        let (msg, is_err) = run("k");
+        assert!(!is_err && msg.starts_with("Importado do Plane: 1 projeto(s), 1 itens"), "{msg}");
+        let db = Db::open(&path).unwrap();
+        let p = db.list_projects(true).unwrap().into_iter().find(|p| p.identifier == "IMP").expect("projeto importado");
+        let items = db.list_issues(&nexo::db::IssueFilter { project_id: Some(p.id), ..Default::default() }).unwrap();
+        assert_eq!(items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["Veio do Plane"]);
+        let _ = std::fs::remove_file(path);
     }
 }

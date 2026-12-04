@@ -198,6 +198,17 @@ mod tls_probe {
         let j = super::Job { url: "https://httpbin.org/post".into(), secret: "s".into(), event: "issue".into(), body: b"{}".to_vec() };
         assert_eq!(super::deliver(&j).unwrap(), 200);
     }
+
+    /// Certificado inválido tem de ser recusado: senão o corpo assinado do webhook iria para qualquer um.
+    #[test]
+    #[ignore = "precisa de internet"]
+    fn https_rejects_bad_certificates() {
+        for host in ["expired", "self-signed", "wrong.host", "untrusted-root"] {
+            let j = super::Job { url: format!("https://{host}.badssl.com/"), secret: "s".into(), event: "issue".into(), body: b"{}".to_vec() };
+            let e = super::deliver(&j).expect_err(host);
+            assert!(!e.is_empty(), "{host}");
+        }
+    }
 }
 
 #[cfg(test)]

@@ -490,7 +490,28 @@ impl Db {
             path: path.to_path_buf(),
         };
         db.seed_if_empty().map_err(|e| format!("Erro no seed inicial: {e}"))?;
+        db.rebuild_search_if_empty();
         Ok(db)
+    }
+
+    /// Banco com itens/páginas mas sem índice de busca (índice apagado, banco montado por script): reconstrói.
+    /// shortcut: só reage a índice VAZIO; linhas soltas de um índice parcial não são detectadas (precisaria comparar por id).
+    fn rebuild_search_if_empty(&self) {
+        let n = |sql: &str| self.conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0);
+        if n("SELECT COUNT(*) FROM issues_fts") == 0 && n("SELECT COUNT(*) FROM issues WHERE deleted_at IS NULL") > 0 {
+            let _ = self.conn.execute(
+                "INSERT INTO issues_fts (issue_id, project_id, issue_key, name, description_stripped)
+                 SELECT i.id, i.project_id, p.identifier || '-' || i.sequence_id, i.name, i.description_stripped
+                 FROM issues i JOIN projects p ON p.id = i.project_id WHERE i.deleted_at IS NULL",
+                [],
+            );
+        }
+        if n("SELECT COUNT(*) FROM pages_fts") == 0 && n("SELECT COUNT(*) FROM pages WHERE deleted_at IS NULL") > 0 {
+            let _ = self.conn.execute(
+                "INSERT INTO pages_fts (page_id, name, description_stripped) SELECT id, name, description_stripped FROM pages WHERE deleted_at IS NULL",
+                [],
+            );
+        }
     }
 
     pub fn open_in_memory() -> Result<Self, String> {
@@ -1820,7 +1841,11 @@ impl Db {
         let seq: i64 = self
             .conn
             .query_row(
-                "UPDATE project_sequences SET last_sequence = last_sequence + 1 WHERE project_id = ?1 RETURNING last_sequence",
+                // INSERT..ON CONFLICT: projeto sem linha em project_sequences (banco montado por script) continua do maior número usado
+                "INSERT INTO project_sequences (project_id, last_sequence)
+                 VALUES (?1, COALESCE((SELECT MAX(sequence_id) FROM issues WHERE project_id = ?1), 0) + 1)
+                 ON CONFLICT(project_id) DO UPDATE SET last_sequence = last_sequence + 1
+                 RETURNING last_sequence",
                 params![proj.id],
                 |r| r.get(0),
             )
