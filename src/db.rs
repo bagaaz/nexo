@@ -1799,16 +1799,12 @@ impl Db {
             None
         };
 
-        self.conn
-            .execute(
-                "UPDATE project_sequences SET last_sequence = last_sequence + 1 WHERE project_id = ?1",
-                params![proj.id],
-            )
-            .map_err(|e| e.to_string())?;
+        // Reserva e lê o número na MESMA instrução: com UPDATE e SELECT separados, outra conexão (API/MCP/janela)
+        // podia incrementar no meio e as duas ficavam com o mesmo número (UNIQUE constraint failed).
         let seq: i64 = self
             .conn
             .query_row(
-                "SELECT last_sequence FROM project_sequences WHERE project_id = ?1",
+                "UPDATE project_sequences SET last_sequence = last_sequence + 1 WHERE project_id = ?1 RETURNING last_sequence",
                 params![proj.id],
                 |r| r.get(0),
             )

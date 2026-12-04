@@ -798,6 +798,20 @@ fn finish(app: &AppWindow, c: &Rc<RefCell<UiController>>, res: Result<String, St
     c.borrow_mut().refresh_all(app);
 }
 
+/// Texto (e se é erro) mostrado ao terminar o import do Plane.
+fn plane_import_report(res: Result<nexo::plane_import::Summary, String>) -> (String, bool) {
+    match res {
+        Ok(r) => {
+            let mut m = format!("Importado do Plane: {} projeto(s), {} itens, {} comentários ({} já existiam).", r.projects, r.issues, r.comments, r.skipped);
+            if let Some(first) = r.warnings.first() {
+                m.push_str(&format!(" {} aviso(s), ex.: {first}", r.warnings.len()));
+            }
+            (m, !r.warnings.is_empty())
+        }
+        Err(e) => (format!("Falha ao importar do Plane: {e}"), true),
+    }
+}
+
 /// Liga todos os callbacks da janela ao controlador. Fica fora de `main` para os testes poderem
 /// montar a janela (com o backend de teste do Slint) e disparar os mesmos callbacks que o usuário dispara.
 fn wire_callbacks(ui: &AppWindow, ctrl: &Rc<RefCell<UiController>>) {
@@ -2014,16 +2028,8 @@ fn wire_callbacks(ui: &AppWindow, ctrl: &Rc<RefCell<UiController>>) {
                     let w2 = w.clone();
                     nexo::plane_import::import_from_plane(&db, &url, &slug, &key, &move |m| say(&w2, m.to_string(), false, false))
                 });
-                match res {
-                    Ok(r) => {
-                        let mut m = format!("Importado do Plane: {} projeto(s), {} itens, {} comentários ({} já existiam).", r.projects, r.issues, r.comments, r.skipped);
-                        if let Some(first) = r.warnings.first() {
-                            m.push_str(&format!(" {} aviso(s), ex.: {first}", r.warnings.len()));
-                        }
-                        say(&w, m, !r.warnings.is_empty(), true);
-                    }
-                    Err(e) => say(&w, format!("Falha ao importar do Plane: {e}"), true, true),
-                }
+                let (msg, is_err) = plane_import_report(res);
+                say(&w, msg, is_err, true);
             });
         });
     }
@@ -3139,5 +3145,16 @@ mod ui_tests {
         assert_eq!(ui.invoke_suggest_project_sigla("Meu Projeto Legal".into()), suggest_project_ident("Meu Projeto Legal"));
         assert_eq!(ui.invoke_scale_path("M 0 0 L 100 100".into(), 50.0, 20.0), "M 0.0 0.0 L 50.0 20.0");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn plane_import_report_messages() {
+        use nexo::plane_import::Summary;
+        let ok = Summary { projects: 2, issues: 10, skipped: 3, comments: 4, warnings: vec![] };
+        assert_eq!(plane_import_report(Ok(ok)), ("Importado do Plane: 2 projeto(s), 10 itens, 4 comentários (3 já existiam).".to_string(), false));
+        let warn = Summary { projects: 1, issues: 1, skipped: 0, comments: 0, warnings: vec!["a".into(), "b".into()] };
+        let (m, err) = plane_import_report(Ok(warn));
+        assert!(err && m.ends_with("2 aviso(s), ex.: a"), "{m}");
+        assert_eq!(plane_import_report(Err("sem rede".into())), ("Falha ao importar do Plane: sem rede".to_string(), true));
     }
 }

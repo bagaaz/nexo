@@ -152,3 +152,33 @@ fn headless_server_serves_api_with_auth() {
     assert_eq!(r.status(), 201);
     assert!(Db::open(&dir.join("nexo.db")).unwrap().list_projects(false).unwrap().iter().any(|p| p.identifier == "HDL"));
 }
+
+#[test]
+fn require_api_key_mode_rejects_anonymous_requests() {
+    let dir = tmp("reqkey");
+    let child = cmd(env!("CARGO_BIN_EXE_nexo"), &dir).arg("--headless").env("NEXO_PORT", "0").env("NEXO_REQUIRE_API_KEY", "1").stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    let mut h = Headless(child);
+    let mut line = String::new();
+    BufReader::new(h.0.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let port: u16 = line.split("127.0.0.1:").nth(1).and_then(|r| r.split(' ').next()).and_then(|p| p.parse().ok()).unwrap_or_else(|| panic!("porta não encontrada em: {line}"));
+    let base = format!("http://127.0.0.1:{port}");
+    let end = Instant::now() + Duration::from_secs(10);
+    while ureq::get(&format!("{base}/health")).call().is_err() {
+        assert!(Instant::now() < end, "servidor não subiu");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let key = Db::open(&dir.join("nexo.db")).unwrap().get_settings().api_key;
+    let status = |r: Result<ureq::Response, ureq::Error>| match r { Ok(r) => r.status(), Err(ureq::Error::Status(c, _)) => c, Err(e) => panic!("{e}") };
+    // sem chave: nada de dados, nem pela REST nem pelo MCP
+    assert_eq!(status(ureq::get(&format!("{base}/api/v1/users/me/")).call()), 401);
+    assert_eq!(status(ureq::get(&format!("{base}/api/v1/workspaces/local/projects/")).call()), 401);
+    assert_eq!(status(ureq::post(&format!("{base}/mcp")).send_string(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)), 401);
+    assert_eq!(status(ureq::get(&format!("{base}/api/v1/export/")).call()), 401);
+    // chave errada continua barrada, a certa passa
+    assert_eq!(status(ureq::get(&format!("{base}/api/v1/users/me/")).set("X-API-Key", "errada").call()), 401);
+    assert_eq!(status(ureq::get(&format!("{base}/api/v1/users/me/")).set("X-API-Key", &key).call()), 200);
+    assert_eq!(status(ureq::post(&format!("{base}/mcp")).set("X-API-Key", &key).send_string(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)), 200);
+    // health e preflight CORS seguem abertos
+    assert_eq!(status(ureq::get(&format!("{base}/health")).call()), 200);
+    assert_eq!(status(ureq::request("OPTIONS", &format!("{base}/api/v1/projects/")).call()), 204);
+}
