@@ -182,3 +182,76 @@ fn require_api_key_mode_rejects_anonymous_requests() {
     assert_eq!(status(ureq::get(&format!("{base}/health")).call()), 200);
     assert_eq!(status(ureq::request("OPTIONS", &format!("{base}/api/v1/projects/")).call()), 204);
 }
+
+/// Sobe o binário com `args` e devolve (processo, porta, stderr lido até a linha de "ativo").
+fn start_server(dir: &Path, args: &[&str]) -> (Headless, u16, std::process::ChildStderr) {
+    let child = cmd(env!("CARGO_BIN_EXE_nexo"), dir).args(args).env("NEXO_PORT", "0").stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut h = Headless(child);
+    let mut line = String::new();
+    BufReader::new(h.0.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let port: u16 = line.rsplit(':').next().and_then(|r| r.split(' ').next()).and_then(|p| p.parse().ok()).unwrap_or_else(|| panic!("porta não encontrada em: {line}"));
+    let end = Instant::now() + Duration::from_secs(10);
+    while ureq::get(&format!("http://127.0.0.1:{port}/health")).call().is_err() {
+        assert!(Instant::now() < end, "servidor não subiu");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let err = h.0.stderr.take().unwrap();
+    (h, port, err)
+}
+
+fn status(r: Result<ureq::Response, ureq::Error>) -> u16 {
+    match r { Ok(r) => r.status(), Err(ureq::Error::Status(c, _)) => c, Err(e) => panic!("{e}") }
+}
+
+#[test]
+fn server_mode_listens_on_the_network_and_forces_the_api_key() {
+    let dir = tmp("server");
+    let (h, port, mut stderr) = start_server(&dir, &["--server"]);
+    let url = format!("http://127.0.0.1:{port}/api/v1/users/me/");
+    // 0.0.0.0 é alcançável por 127.0.0.1; sem NEXO_REQUIRE_API_KEY a chave é obrigatória mesmo assim
+    assert_eq!(status(ureq::get(&url).call()), 401, "servidor na rede aceitou requisição anônima");
+    let key = Db::open(&dir.join("nexo.db")).unwrap().get_settings().api_key;
+    assert_eq!(status(ureq::get(&url).set("X-API-Key", &key).call()), 200);
+    assert_eq!(status(ureq::get(&format!("http://127.0.0.1:{port}/health")).call()), 200, "/health segue aberto");
+    drop(h); // mata o processo para o stderr chegar ao fim
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut stderr, &mut text).unwrap();
+    assert!(text.contains("AVISO") && text.contains("TLS"), "faltou o aviso de TLS: {text}");
+}
+
+#[test]
+fn loopback_bind_stays_open_without_warning_and_env_var_is_honoured() {
+    // --server --bind 127.0.0.1: só esta máquina, então não força a chave nem avisa
+    let dir = tmp("server-lo");
+    let (h, port, mut stderr) = start_server(&dir, &["--server", "--bind", "127.0.0.1"]);
+    assert_eq!(status(ureq::get(&format!("http://127.0.0.1:{port}/api/v1/users/me/")).call()), 200);
+    drop(h);
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut stderr, &mut text).unwrap();
+    assert!(!text.contains("AVISO"), "{text}");
+
+    // NEXO_BIND=0.0.0.0 sem --server (modo headless) também expõe e força a chave
+    let dir = tmp("server-env");
+    let child = cmd(env!("CARGO_BIN_EXE_nexo"), &dir).arg("--headless").env("NEXO_PORT", "0").env("NEXO_BIND", "0.0.0.0").stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    let mut h = Headless(child);
+    let mut line = String::new();
+    BufReader::new(h.0.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let port: u16 = line.rsplit(':').next().and_then(|r| r.split(' ').next()).and_then(|p| p.parse().ok()).unwrap();
+    let end = Instant::now() + Duration::from_secs(10);
+    while ureq::get(&format!("http://127.0.0.1:{port}/health")).call().is_err() {
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(status(ureq::get(&format!("http://127.0.0.1:{port}/api/v1/users/me/")).call()), 401);
+}
+
+#[test]
+fn bad_bind_address_fails_loudly_and_show_api_key_prints_the_key() {
+    let dir = tmp("server-bad");
+    let out = cmd(env!("CARGO_BIN_EXE_nexo"), &dir).args(["--server", "--bind", "999.1.1.1"]).env("NEXO_PORT", "0").output().unwrap();
+    assert!(!out.status.success(), "endereço inválido não pode subir");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Falha ao iniciar servidor HTTP"), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = cmd(env!("CARGO_BIN_EXE_nexo"), &dir).arg("--show-api-key").output().unwrap();
+    let key = Db::open(&dir.join("nexo.db")).unwrap().get_settings().api_key;
+    assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == key, "{}", String::from_utf8_lossy(&out.stdout));
+}

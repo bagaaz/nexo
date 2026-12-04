@@ -1,6 +1,6 @@
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
-use nexo::api::spawn_http_server;
+use nexo::api::spawn_http_server_on;
 use nexo::db::{
     estimate_values, iso_to_date_br, mask_date_br, mask_hex_color, mask_project_ident,
     parse_date_br_to_iso, priority_label_pt, relation_label_pt, suggest_project_ident,
@@ -2243,15 +2243,26 @@ fn main() {
         eprintln!("Backup diário falhou: {e}");
     }
     let settings = db.get_settings();
+    // `nexo --show-api-key`: o servidor não tem janela, então a chave sai por aqui
+    if args.iter().any(|a| a == "--show-api-key") {
+        println!("{}", settings.api_key);
+        return;
+    }
     let desired_port: u16 = nexo::db::env_var("PORT")
         .and_then(|s| s.parse().ok())
         .unwrap_or(settings.http_port);
 
-    // Modo servidor headless (útil para testes de integração e automação)
-    if args.iter().any(|a| a == "--headless") {
-        let port = spawn_http_server(db.path.clone(), desired_port, Arc::new(|| {}))
+    // Endereço de escuta: `--bind <ip>` ou NEXO_BIND; `--server` abre para a rede (0.0.0.0); o resto fica só em 127.0.0.1.
+    let server_mode = args.iter().any(|a| a == "--server");
+    let bind = args.iter().position(|a| a == "--bind").and_then(|i| args.get(i + 1).cloned())
+        .or_else(|| nexo::db::env_var("BIND"))
+        .unwrap_or_else(|| if server_mode { "0.0.0.0".into() } else { "127.0.0.1".into() });
+
+    // Modo servidor sem janela (`--server` na rede; `--headless` para testes e automação local)
+    if server_mode || args.iter().any(|a| a == "--headless") {
+        let port = spawn_http_server_on(&bind, db.path.clone(), desired_port, Arc::new(|| {}))
             .expect("Falha ao iniciar servidor HTTP");
-        println!("Nexo headless ativo em http://127.0.0.1:{port} (API /api/v1 & MCP /mcp)");
+        println!("Nexo {} ativo em http://{bind}:{port} (API /api/v1 & MCP /mcp)", if server_mode { "servidor" } else { "headless" });
         loop {
             std::thread::park();
         }
@@ -2259,7 +2270,8 @@ fn main() {
 
     let ui = AppWindow::new().expect("Falha ao criar janela nativa Slint");
     let weak_for_http = ui.as_weak();
-    let actual_port = spawn_http_server(
+    let actual_port = spawn_http_server_on(
+        &bind,
         db.path.clone(),
         desired_port,
         Arc::new(move || {

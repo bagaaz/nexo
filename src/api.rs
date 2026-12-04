@@ -8,13 +8,37 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
+/// `true` para endereços que só esta máquina alcança (padrão do Nexo).
+pub fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost") || host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().map(|a| a.is_loopback()).unwrap_or(false)
+}
+
 pub fn spawn_http_server(
     db_path: PathBuf,
     port: u16,
     on_mutate: Arc<dyn Fn() + Send + Sync>,
 ) -> Result<u16, String> {
-    let addr = format!("127.0.0.1:{port}");
+    spawn_http_server_on("127.0.0.1", db_path, port, on_mutate)
+}
+
+/// Sobe a API em `host:port`. Fora de loopback a chave de API passa a ser OBRIGATÓRIA (mesmo sem NEXO_REQUIRE_API_KEY):
+/// expor a API na rede sem autenticação entregaria todos os dados.
+pub fn spawn_http_server_on(
+    host: &str,
+    db_path: PathBuf,
+    port: u16,
+    on_mutate: Arc<dyn Fn() + Send + Sync>,
+) -> Result<u16, String> {
+    // Só IP ou localhost: qualquer outro texto iria para o DNS (lento e imprevisível) e esconderia o erro de digitação.
+    if !host.eq_ignore_ascii_case("localhost") && host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_err() {
+        return Err(format!("Endereço de escuta inválido '{host}': use um IP (ex.: 0.0.0.0 ou 127.0.0.1) ou localhost."));
+    }
+    let exposed = !is_loopback_host(host);
+    let addr = if host.contains(':') && !host.starts_with('[') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
     let server = Server::http(&addr).map_err(|e| format!("Falha ao iniciar servidor HTTP em {addr}: {e}"))?;
+    if exposed {
+        eprintln!("AVISO: API exposta na rede em {addr} sem TLS. Chave de API obrigatória. Coloque um proxy reverso com HTTPS (Caddy/nginx) na frente antes de usar fora de uma rede confiável.");
+    }
     let actual_port = server
         .server_addr()
         .to_ip()
@@ -28,7 +52,7 @@ pub fn spawn_http_server(
                 return;
             };
             for req in server.incoming_requests() {
-                let mutated = handle_http_request(&db, req);
+                let mutated = handle_http_request(&db, req, exposed);
                 if mutated {
                     on_mutate();
                 }
@@ -142,7 +166,7 @@ fn paginate<T: Serialize>(items: Vec<T>, query: &HashMap<String, String>) -> Val
 
 const MAX_BODY: u64 = 16 << 20;
 
-fn handle_http_request(db: &Db, mut req: Request) -> bool {
+fn handle_http_request(db: &Db, mut req: Request, force_key: bool) -> bool {
     let method = req.method().clone();
     if method == Method::Options {
         let _ = req.respond(empty_response(204));
@@ -162,7 +186,7 @@ fn handle_http_request(db: &Db, mut req: Request) -> bool {
     }
 
     // Validação de X-API-Key: se o cliente enviou X-API-Key (ou NEXO_REQUIRE_API_KEY=1), valida estritamente
-    let require_key = crate::db::env_var("REQUIRE_API_KEY").as_deref() == Some("1");
+    let require_key = force_key || crate::db::env_var("REQUIRE_API_KEY").as_deref() == Some("1");
     let supplied_key = req
         .headers()
         .iter()

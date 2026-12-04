@@ -20,7 +20,7 @@ Regra de trabalho: cada item entra pequeno, **com testes**, é commitado e só e
 
 ## Fase 1 — servidor com contas
 
-- [ ] 1.1 `--server` / `NEXO_BIND`: escuta configurável (padrão continua `127.0.0.1`); `REQUIRE_API_KEY` ligado automaticamente fora de loopback; aviso no log quando exposto sem TLS.
+- [x] 1.1 `--server` / `--bind` / `NEXO_BIND`: `--server` escuta em `0.0.0.0` (sem janela); sem ele o padrão continua `127.0.0.1`. Fora de loopback a chave de API é obrigatória sozinha e há aviso de TLS no log. Só aceita IP ou `localhost` (nome de host iria ao DNS). `--show-api-key` imprime a chave (o servidor não tem janela). Testes: `tests/server.rs` e `tests/cli.rs`.
 - [ ] 1.2 Modelo de usuários: colunas de e-mail único, hash de senha, papel e ativo na tabela `users`; migração sem perder os dados (o usuário `local` vira o dono dos dados atuais).
 - [ ] 1.3 Hash de senha (PBKDF2) + política de senha; testes com vetores conhecidos.
 - [ ] 1.4 `--create-admin` (primeiro administrador) e criação/edição/desativação de usuários pela API (só admin).
