@@ -797,7 +797,7 @@ impl Db {
                 ),
                 state: st_prog,
                 priority: Some("urgent".into()),
-                target_date: Some(Utc::now().format("%Y-%m-%d").to_string()),
+                target_date: Some(today_local()),
                 labels: Some(vec![lbl_feat.id.clone()]),
                 ..Default::default()
             })
@@ -1059,7 +1059,7 @@ impl Db {
     }
 
     pub fn dashboard_stats(&self) -> DashboardStats {
-        let today = Utc::now().format("%Y-%m-%d").to_string();
+        let today = today_local();
         let total_projects = self
             .conn
             .query_row("SELECT COUNT(*) FROM projects WHERE deleted_at IS NULL AND archived_at IS NULL", [], |r| r.get(0))
@@ -1953,7 +1953,7 @@ impl Db {
                 if new_state_obj.group != "completed" && new_state_obj.group != "cancelled" {
                     return Err("Apenas itens Concluídos ou Cancelados podem ser arquivados.".into());
                 }
-                Some(Utc::now().format("%Y-%m-%d").to_string())
+                Some(today_local())
             }
             Some(false) => None,
             None => cur.archived_at.clone(),
@@ -2779,7 +2779,7 @@ impl Db {
         let done_dates: Vec<String> = issues
             .iter()
             .filter(|i| i.state_group == "completed")
-            .filter_map(|i| i.completed_at.as_deref().map(|d| d.chars().take(10).collect()))
+            .filter_map(|i| i.completed_at.as_deref().map(local_day))
             .collect();
         let days = (end - start).num_days().max(0);
         let mut out = Vec::new();
@@ -3127,6 +3127,14 @@ pub fn priority_label_pt(p: &str) -> &'static str {
     }
 }
 
+/// `completed_at` é gravado em UTC; o burndown é por dia LOCAL. Sem converter, quem conclui um item à noite
+/// (no Brasil, depois das 21h) o veria só no dia seguinte.
+fn local_day(iso_utc: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(iso_utc)
+        .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|_| iso_utc.chars().take(10).collect())
+}
+
 fn build_fts_prefix_query(raw: &str) -> String {
     raw.split_whitespace()
         .map(|tok| {
@@ -3151,7 +3159,7 @@ fn append_pql_clauses(pql: &str, sql: &mut String, binds: &mut Vec<String>) -> R
     if trimmed.is_empty() {
         return Ok(());
     }
-    let today = Utc::now().format("%Y-%m-%d").to_string();
+    let today = today_local();
     let expr = pql_expr(trimmed, binds, &today, 0)?;
     sql.push_str(" AND ");
     sql.push_str(&expr);

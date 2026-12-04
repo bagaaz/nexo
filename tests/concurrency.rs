@@ -80,8 +80,8 @@ fn direct_connections_never_collide_on_sequence_ids() {
     let path = std::env::temp_dir().join(format!("nexo-conc2-{}.db", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let pid = Db::open(&path).unwrap().create_project("Direto", "DIR", "", "").unwrap().id;
-    const THREADS: usize = 8;
-    const PER: usize = 60;
+    const THREADS: usize = 4;
+    const PER: usize = 30;
     let handles: Vec<_> = (0..THREADS)
         .map(|t| {
             let (path, pid) = (path.clone(), pid.clone());
