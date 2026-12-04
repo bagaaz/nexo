@@ -2950,6 +2950,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "flate2",
+ "i-slint-backend-testing",
  "rusqlite",
  "serde",
  "serde_json",

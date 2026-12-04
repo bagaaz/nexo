@@ -798,6 +798,13 @@ fn finish(app: &AppWindow, c: &Rc<RefCell<UiController>>, res: Result<String, St
     c.borrow_mut().refresh_all(app);
 }
 
+/// Abre só para leitura (sem migrar nem alterar o arquivo) e confere que é um banco do Nexo.
+fn backup_is_valid(path: &str) -> bool {
+    rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .and_then(|c| c.query_row("SELECT COUNT(*) FROM projects", [], |r| r.get::<_, i64>(0)))
+        .is_ok()
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
@@ -814,6 +821,11 @@ fn main() {
     if let Some(i) = args.iter().position(|a| a == "--restore") {
         let src = args.get(i + 1).expect("uso: nexo --restore <arquivo.db>");
         let dst = nexo::db::default_db_path();
+        // valida o backup ANTES de mexer no banco atual: um caminho errado não pode deixar o app sem dados
+        if !backup_is_valid(src) {
+            eprintln!("Backup inválido ou não encontrado: {src}. Nada foi alterado.");
+            std::process::exit(1);
+        }
         if dst.exists() {
             std::fs::rename(&dst, dst.with_extension("db.antes-restore")).expect("não foi possível guardar o banco atual");
         }
@@ -2319,5 +2331,179 @@ mod cal_tests {
         assert_eq!(undated, 0);
         assert_eq!(super::build_calendar(&[], 1, today).0, "Janeiro de 2027");
         assert_eq!(super::build_calendar(&[], -12, today).0, "Dezembro de 2025");
+    }
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use super::*;
+    use slint::Model;
+
+    fn app() -> (AppWindow, Rc<RefCell<UiController>>) {
+        // cada teste roda em sua própria thread; o backend de teste é por thread e dispensa janela/display
+        i_slint_backend_testing::init_no_event_loop();
+        let ctrl = UiController {
+            db: Db::open_in_memory().unwrap(),
+            collapsed_states: HashSet::new(),
+            last_data_version: 0,
+            last_win_size: (0, 0),
+            actual_port: 43110,
+            cal_offset: 0,
+        };
+        (AppWindow::new().unwrap(), Rc::new(RefCell::new(ctrl)))
+    }
+
+    fn mk(db: &Db, pid: &str, name: &str, due: Option<&str>) -> nexo::db::Issue {
+        db.create_issue(CreateIssueInput { project_id: pid.into(), name: name.into(), target_date: due.map(Into::into), ..Default::default() }).unwrap()
+    }
+
+    #[test]
+    fn hex_colors_fall_back_to_brand_blue() {
+        let blue = Color::from_rgb_u8(0x3F, 0x76, 0xFF);
+        assert_eq!(parse_hex_color("#204AE3"), Color::from_rgb_u8(0x20, 0x4A, 0xE3));
+        assert_eq!(parse_hex_color("  ff0000 "), Color::from_rgb_u8(255, 0, 0));
+        for bad in ["", "#abc", "#12345", "#gggggg", "#1234567", "azul"] {
+            assert_eq!(parse_hex_color(bad), blue, "{bad}");
+        }
+    }
+
+    #[test]
+    fn small_formatters() {
+        assert_eq!(short_time("2026-12-04T09:19:14.478Z"), "2026-12-04 09:19");
+        assert_eq!(short_time("2026-12-04"), "2026-12-04");
+        assert_eq!((progress(0, 0), progress(-1, -5), progress(5, 10), progress(20, 10)), (0.0, 0.0, 0.5, 1.0));
+        assert_eq!(date_range_br(Some("2026-01-05"), Some("2026-01-19")), "05/01/2026 – 19/01/2026");
+        assert_eq!(date_range_br(Some("2026-01-05"), None), "desde 05/01/2026");
+        assert_eq!(date_range_br(None, Some("2026-01-19")), "até 19/01/2026");
+        assert_eq!(date_range_br(None, None), "");
+    }
+
+    #[test]
+    fn mcp_snippet_is_valid_json_with_port_and_key() {
+        let v: serde_json::Value = serde_json::from_str(&build_mcp_json_snippet(43110, "nexo_abc")).unwrap();
+        assert_eq!(v["mcpServers"]["nexo-http"]["url"], "http://127.0.0.1:43110/mcp");
+        assert_eq!(v["mcpServers"]["nexo-http"]["headers"]["X-API-Key"], "nexo_abc");
+        assert!(v["mcpServers"]["nexo-stdio"]["command"].as_str().unwrap().contains("nexo-mcp"));
+    }
+
+    #[test]
+    fn burndown_and_path_scaling() {
+        let pt = |ideal: f64, remaining: Option<f64>| BurndownPoint { date: String::new(), ideal, remaining };
+        assert_eq!(burndown_paths(&[]), (String::new(), String::new()));
+        assert_eq!(burndown_paths(&[pt(0.0, Some(0.0)), pt(0.0, Some(0.0))]), (String::new(), String::new()), "sem escopo não desenha");
+        let (ideal, actual) = burndown_paths(&[pt(10.0, Some(10.0)), pt(5.0, Some(8.0)), pt(0.0, None)]);
+        assert_eq!(ideal, "M 0.00 0.00 L 50.00 50.00 L 100.00 100.00");
+        assert_eq!(actual, "M 0.00 0.00 L 50.00 20.00", "dias futuros ficam fora da linha real");
+        assert_eq!(burndown_paths(&[pt(4.0, Some(4.0)), pt(2.0, None)]).1, "", "um ponto só não faz linha");
+        assert_eq!(scale_path("M 0.00 0.00 L 50.00 100.00", 200.0, 40.0), "M 0.0 0.0 L 100.0 40.0");
+        assert_eq!(scale_path("", 10.0, 10.0), "");
+    }
+
+    #[test]
+    fn issue_row_formats_labels_dates_and_fallbacks() {
+        let (_, c) = app();
+        let db = &c.borrow().db;
+        let pid = db.list_projects(false).unwrap()[0].id.clone();
+        let l1 = db.create_label(&pid, "bug", "#ff0000", "", None).unwrap().id;
+        let l2 = db.create_label(&pid, "ux", "#00ff00", "", None).unwrap().id;
+        let l3 = db.create_label(&pid, "api", "#0000ff", "", None).unwrap().id;
+        let i = db.create_issue(CreateIssueInput { project_id: pid.clone(), name: "Com etiquetas".into(), target_date: Some("2030-05-09".into()), labels: Some(vec![l1, l2, l3]), ..Default::default() }).unwrap();
+        let u = to_ui_issue(&db.get_issue(&i.id).unwrap());
+        assert!(u.has_label && u.label_name.ends_with("+2"), "{}", u.label_name);
+        assert_eq!(u.due_date, "09/05/2030");
+        let plain = to_ui_issue(&mk(db, &pid, "Sem nada", None));
+        assert!(!plain.has_label);
+        assert_eq!((plain.label_name.as_str(), plain.due_date.as_str(), plain.estimate.as_str()), ("", "", ""));
+        assert_eq!(plain.label_color, Color::from_rgb_u8(0x00, 0x9F, 0xF5));
+    }
+
+    #[test]
+    fn calendar_places_items_by_due_date_and_counts_undated() {
+        let (_, c) = app();
+        let db = &c.borrow().db;
+        let pid = db.list_projects(false).unwrap()[0].id.clone();
+        mk(db, &pid, "No dia 15", Some("2026-12-15"));
+        mk(db, &pid, "Também 15", Some("2026-12-15"));
+        mk(db, &pid, "Fim de nov", Some("2026-11-30")); // aparece na 1ª linha da grade de dezembro
+        mk(db, &pid, "Sem prazo", None);
+        let all = db.list_issues(&IssueFilter { project_id: Some(pid), ..Default::default() }).unwrap();
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        let (_, days, undated) = build_calendar(&all, 0, today);
+        let at = |d: usize| days[d].items.iter().map(|i| i.title.to_string()).collect::<Vec<_>>();
+        assert_eq!(days.iter().filter(|d| d.in_month).count(), 31);
+        assert_eq!(days.iter().find(|d| d.in_month && d.day == 15).unwrap().items.row_count(), 2);
+        assert_eq!(at(1), ["Fim de nov"], "30/11 é o 2º dia da grade (domingo 29/11 primeiro)");
+        let sem_prazo = all.iter().filter(|i| i.target_date.is_none()).count() as i32;
+        assert!(sem_prazo >= 1 && undated == sem_prazo, "{undated} x {sem_prazo}"); // o workspace novo já traz itens de exemplo
+        // outro mês: nenhum desses itens aparece
+        let (_, jan, _) = build_calendar(&all, 1, today);
+        assert!(jan.iter().all(|d| d.items.row_count() == 0 || d.day == 1));
+    }
+
+    #[test]
+    fn refresh_all_fills_dashboard_projects_and_urls() {
+        let (ui, c) = app();
+        let (pid, key) = {
+            let b = c.borrow();
+            let pid = b.db.list_projects(false).unwrap()[0].id.clone();
+            mk(&b.db, &pid, "Atrasado", Some("2000-01-01"));
+            mk(&b.db, &pid, "Normal", None);
+            (pid, b.db.get_settings().api_key)
+        };
+        c.borrow_mut().refresh_all(&ui);
+        assert_eq!(ui.get_workspace_name().to_string(), c.borrow().db.get_workspace().name);
+        assert!(ui.get_stat_total() >= 2 && ui.get_stat_overdue() >= 1 && ui.get_stat_open() >= 2);
+        assert!(ui.get_projects().row_count() >= 1);
+        assert_eq!(ui.get_current_project_id().to_string(), pid, "seleciona o primeiro projeto");
+        assert!(ui.get_recent_issues().iter().any(|i| i.title == "Atrasado"));
+        assert_eq!(ui.get_api_key().to_string(), key);
+        assert_eq!(ui.get_api_base_url().to_string(), "http://127.0.0.1:43110/api/v1");
+        assert_eq!(ui.get_mcp_http_url().to_string(), "http://127.0.0.1:43110/mcp");
+        assert!(ui.get_mcp_json_config().contains("43110"));
+
+        // projeto atual que deixou de existir: volta para o primeiro
+        ui.set_current_project_id("sumiu".into());
+        c.borrow_mut().refresh_all(&ui);
+        assert_eq!(ui.get_current_project_id().to_string(), pid);
+    }
+
+    #[test]
+    fn refresh_all_works_on_empty_workspace() {
+        let (ui, c) = app();
+        let ids: Vec<String> = c.borrow().db.list_projects(false).unwrap().into_iter().map(|p| p.id).collect();
+        for id in ids {
+            c.borrow().db.delete_project(&id).unwrap();
+        }
+        c.borrow_mut().refresh_all(&ui);
+        assert_eq!(ui.get_projects().row_count(), 0);
+        assert_eq!(ui.get_current_project_id().to_string(), "");
+        assert_eq!(ui.get_stat_total(), 0);
+    }
+
+    #[test]
+    fn command_palette_filters_actions_issues_and_pages() {
+        let (ui, c) = app();
+        let b = c.borrow();
+        let pid = b.db.list_projects(false).unwrap()[0].id.clone();
+        mk(&b.db, &pid, "Corrigir relatório mensal", None);
+        b.db.create_page(None, None, "Manual de relatórios", "<p>texto</p>").unwrap();
+        let items = |q: &str| -> Vec<(String, String)> {
+            b.populate_palette(&ui, q);
+            ui.get_palette_items().iter().map(|i| (i.kind.to_string(), i.title.to_string())).collect()
+        };
+        let all = items("");
+        assert_eq!(all.iter().filter(|(k, _)| k == "action").count(), 7);
+        assert!(all.iter().any(|(k, t)| k == "issue" && t.contains("relatório")));
+        assert!(all.iter().any(|(k, t)| k == "page" && t.contains("Manual")));
+        // filtra por ação (sem diferenciar maiúsculas) e esconde o resto
+        let criar = items("CRIAR");
+        assert_eq!(criar.iter().filter(|(k, _)| k == "action").count(), 3, "{criar:?}");
+        assert!(criar.iter().all(|(k, _)| k == "action"));
+        // busca por texto do item e da página
+        let rel = items("relatório");
+        assert!(rel.iter().any(|(k, _)| k == "issue") && !rel.iter().any(|(k, _)| k == "action"), "{rel:?}");
+        assert!(items("zzzinexistente").is_empty());
+        // não explode com caracteres especiais de busca
+        let _ = items("\"'*(");
     }
 }

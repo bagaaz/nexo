@@ -1259,9 +1259,14 @@ impl Db {
 
     pub fn delete_project(&self, project_id: &str) -> Result<(), String> {
         let now = now_iso();
-        self.conn
-            .execute("UPDATE projects SET deleted_at = ?1 WHERE id = ?2", params![now, project_id])
-            .map_err(|e| e.to_string())?;
+        // itens e páginas saem junto: sem isso continuam em busca, painel e itens recentes
+        for sql in [
+            "UPDATE projects SET deleted_at = ?1 WHERE id = ?2",
+            "UPDATE issues SET deleted_at = ?1 WHERE project_id = ?2 AND deleted_at IS NULL",
+            "UPDATE pages SET deleted_at = ?1 WHERE project_id = ?2 AND deleted_at IS NULL",
+        ] {
+            self.conn.execute(sql, params![now, project_id]).map_err(|e| e.to_string())?;
+        }
         Ok(())
     }
 
@@ -3852,5 +3857,21 @@ mod tests {
         ] {
             assert!(pql_keys(&db, &pid, bad).is_err(), "deveria falhar: {bad}");
         }
+    }
+
+    #[test]
+    fn deleting_project_removes_its_issues_and_pages_everywhere() {
+        let db = Db::open_in_memory().unwrap();
+        let before = db.dashboard_stats().total_issues;
+        let p = db.create_project("Temp", "TMP", "", "").unwrap();
+        db.create_issue(CreateIssueInput { project_id: p.id.clone(), name: "Fantasma único".into(), ..Default::default() }).unwrap();
+        db.create_page(Some(&p.id), None, "Página fantasma", "<p>x</p>").unwrap();
+        assert_eq!(db.dashboard_stats().total_issues, before + 1);
+        db.delete_project(&p.id).unwrap();
+        let found = |q: &str| db.list_issues(&IssueFilter { search: Some(q.into()), ..Default::default() }).unwrap().len();
+        assert_eq!(found("Fantasma"), 0, "busca global");
+        assert_eq!(db.dashboard_stats().total_issues, before, "painel");
+        assert!(db.list_pages(None, false).unwrap().iter().all(|p| p.name != "Página fantasma"));
+        assert!(db.search_pages("fantasma").unwrap().is_empty());
     }
 }
